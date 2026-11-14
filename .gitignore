@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+build/
+/dist/
+node_modules/
+.pnpm-store/
+.__mf__temp/
+.research/
+.test-data/
+frontend/mediagaps/dist/
+*.egg-info/
+
+# Local credentials and runtime data
+.env
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Editor and operating system
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# Original reference documents stay local
+*.docx
+~$*
+docs/MediaGaps_开发交接_*.txt

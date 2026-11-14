@@ -1,0 +1,43 @@
+{
+  "evidence_level": "local_source_only",
+  "python_used_for_probe": "3.14.7",
+  "runtime_poc": "not_executed",
+  "files": {
+    "version.py": {
+      "exists": true,
+      "sha256": "04bb1e96f779f4f320170a206853ba8c3d19acbfb14840ac152c8b5060544482"
+    },
+    "app/sdk/plugin/base.py": {
+      "exists": true,
+      "sha256": "b4cff398b40888f16905e1a471b26be101d7883739463b2b11600ab489230b5b"
+    },
+    "app/sdk/database.py": {
+      "exists": true,
+      "sha256": "117871359735db6a21cddda1a3e6e5cd06817c49cbf735c88dc6bde874b76bfa"
+    },
+    "app/sdk/scheduler.py": {
+      "exists": true,
+      "sha256": "99a0a0a0f5ff69353d5cc922abc2f5b1e2fbf526a3356ea50a066a1b73f47fc9"
+    },
+    "app/api/dependencies/auth.py": {
+      "exists": true,
+      "sha256": "4e32680f31a8220d4c68ba5c30ba95d74026e6b989fc9be1f913c4375acc5e19"
+    },
+    "app/sdk/queries.py": {
+      "exists": true,
+      "sha256": "0621d1b85a57f1adbb02c9452e7a31f4b83eb863451c02ae8a745bcf37a49f06"
+    },
+    "app/chain/subscribe/create.py": {
+      "exists": true,
+      "sha256": "55500c8360769e5e3dc00f1908ec8153a83fa9e4b48c186a85b8466a97d933b7"
+    },
+    "app/modules/emby/emby.py": {
+      "exists": true,
+      "sha256": "671a15c7c695d97c418703ed52dc080d7c06d4120337c759253b74e89227f0f7"
+    },
+    "app/chain/tmdb.py": {
+      "exists": true,
+      "sha256": "d9ca4df697471e2baaf98e9b5e6fc200fe400b31716702f20c9d8b745740ee9e"
+    }
+  }
+}
