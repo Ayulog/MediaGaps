@@ -216,16 +216,30 @@ class MetadataReadAdapter:
 
 
 class SubscriptionReadAdapter:
+    @staticmethod
+    def _row_dict(row, keys):
+        d = {k: getattr(row, k, None) for k in keys}
+        ms = d.get('media_source')
+        if ms is not None and hasattr(ms, 'value'):
+            d['media_source'] = ms.value
+        st = d.get('state')
+        if st in ('N', 'R'):
+            d['state'] = '订阅中'
+        elif st == 'S':
+            d['state'] = '已暂停'
+        return d
+
     def matching(self, target):
         from app.sdk import queries
         filters = {'media_source': target['media_source'], 'media_id': target['media_id']}
         rows, page = [], 1
+        keys = ('id', 'media_source', 'media_id', 'type', 'season', 'username', 'best_version', 'best_version_full', 'state', 'start_episode', 'total_episode', 'episode_group', 'date')
         while True:
             result = queries.list_subscriptions(filters=filters, page={'page': page, 'count': 200})
             for row in result.items:
                 expected_type = '电影' if target['media_type'] == 'movie' else '电视剧'
                 if row.type == expected_type and (target['media_type'] == 'movie' or row.season == target['season']):
-                    rows.append({k: getattr(row, k, None) for k in ('id', 'media_source', 'media_id', 'type', 'season', 'username', 'best_version', 'best_version_full', 'state', 'start_episode', 'total_episode', 'episode_group', 'date')})
+                    rows.append(self._row_dict(row, keys))
             if not result.has_next: return rows
             page += 1
             if page > 100: raise DomainError('SUBSCRIPTION_READ_INCOMPLETE')
@@ -234,10 +248,11 @@ class SubscriptionReadAdapter:
         """Read-only active/history snapshot used for the C overlay."""
         from app.sdk import queries
         rows, page = [], 1
+        keys = ('id', 'media_source', 'media_id', 'type', 'season', 'username', 'best_version', 'best_version_full', 'state', 'start_episode', 'total_episode', 'episode_group', 'date')
         while True:
             result = queries.list_subscriptions(page={'page': page, 'count': 200})
             for row in result.items:
-                rows.append({k: getattr(row, k, None) for k in ('id', 'media_source', 'media_id', 'type', 'season', 'username', 'best_version', 'best_version_full', 'state', 'start_episode', 'total_episode', 'episode_group', 'date')})
+                rows.append(self._row_dict(row, keys))
             if not result.has_next: return rows
             page += 1
             if page > 100: raise DomainError('SUBSCRIPTION_READ_INCOMPLETE')
@@ -247,6 +262,7 @@ class SubscriptionReadAdapter:
         from app.sdk import queries
         filters = {'media_source': target['media_source'], 'media_id': target['media_id']}
         rows, page = [], 1
+        keys = ('id', 'media_source', 'media_id', 'type', 'season', 'username', 'state', 'date', 'date_completed')
         while True:
             result = queries.list_subscription_history(filters=filters, page={'page': page, 'count': 200})
             for row in result.items:
@@ -255,8 +271,7 @@ class SubscriptionReadAdapter:
                     continue
                 if target['media_type'] == 'tv' and getattr(row, 'season', None) not in (None, target['season']):
                     continue
-                rows.append({k: getattr(row, k, None) for k in
-                             ('id', 'media_source', 'media_id', 'type', 'season', 'username', 'state', 'date', 'date_completed')})
+                rows.append(self._row_dict(row, keys))
             if not result.has_next: return rows
             page += 1
             if page > 100: raise DomainError('SUBSCRIPTION_HISTORY_INCOMPLETE')
@@ -277,3 +292,11 @@ class SubscriptionCreateAdapter:
         from app.schemas.types import MediaType
         return SubscribeChain().add(**options, username=action['actor']['name'],
             mtype=MediaType.MOVIE if item['target']['media_type'] == 'movie' else MediaType.TV)
+
+    def create_quick(self, options, media_type, username):
+        if set(options) - self.ALLOWED or options.get('best_version') not in (0, 1) or options.get('best_version_full') not in (0, 1):
+            raise DomainError('HOST_CONTRACT_MISMATCH')
+        from app.chain.subscribe import SubscribeChain
+        from app.schemas.types import MediaType
+        return SubscribeChain().add(**options, username=username, exist_ok=True,
+            mtype=MediaType.MOVIE if media_type == 'movie' else MediaType.TV)

@@ -1,9 +1,9 @@
 {
   "name": "mediagaps-frontend",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "scripts": {"build": "vue-tsc --noEmit && vite build", "check:css": "node scripts/check-css.mjs"},
+  "scripts": {"check:types": "vue-tsc --noEmit", "build": "vue-tsc --noEmit && vite build", "check:css": "node scripts/check-css.mjs"},
   "dependencies": {"vue": "3.5.22"},
   "devDependencies": {"@module-federation/vite": "1.9.0", "@vitejs/plugin-vue": "6.0.1", "typescript": "5.9.3", "vite": "7.1.12", "vue-tsc": "3.1.1"}
 }

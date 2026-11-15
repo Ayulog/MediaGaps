@@ -13,6 +13,7 @@ except Exception:  # unit-test/offline imports
 from .config import validate_config
 from .domain.models import DomainError, TitleKey
 from .domain.gaps import summary, is_ignored, ignored_diagnostics
+from .services.coverage import active as is_active_sub, _int as cov_int, _episode_covered
 from .services.ledger import digest, utcnow
 from .services.retention import cleanup_generations, cleanup_idempotency
 from .services.suspects import build_suspects
@@ -89,6 +90,32 @@ class RuleInput(Input):
     target: str = Field(min_length=1, max_length=180)
     reason: str = Field(default='', max_length=500)
 
+class BatchRuleItem(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+    kind: Literal['title', 'season', 'unit', 'collection', 'diagnostic']
+    target: str = Field(min_length=1, max_length=180)
+    reason: str = Field(default='', max_length=500)
+
+class BatchRuleInput(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+    items: list[BatchRuleItem] = Field(min_length=1, max_length=200)
+
+class QuickSubscribeTarget(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+    key: str | None = Field(default=None, max_length=180)
+    media_source: str = Field(default='themoviedb', min_length=1, max_length=64)
+    media_type: Literal['movie', 'tv']
+    media_id: str | int
+    title: str = Field(min_length=1, max_length=300)
+    year: int | str | None = None
+    season: int | None = None
+    best_version: bool = False
+
+class QuickSubscribeInput(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+    targets: list[QuickSubscribeTarget] = Field(min_length=1, max_length=200)
+    intent: Literal['fill_gap', 'upgrade'] = 'fill_gap'
+
 class TodoInput(Input):
     targets: list[Target] = Field(min_length=1, max_length=100)
     intent: Literal['fill_gap', 'upgrade']
@@ -109,6 +136,31 @@ def actor(user):
     return {'id': str(user.id), 'name': user.name}
 
 
+def _extract_year(row_or_group):
+    if not isinstance(row_or_group, dict):
+        return None
+    y = row_or_group.get('year')
+    if y is None or y == '':
+        d = str(row_or_group.get('date') or '')
+        if len(d) >= 4 and d[:4].isdigit():
+            y = d[:4]
+    if y is None or y == '':
+        return None
+    try:
+        return int(str(y)[:4])
+    except (TypeError, ValueError):
+        return None
+
+
+def _sub_is_active(sub):
+    if not isinstance(sub, dict):
+        return False
+    state = str(sub.get('state') or '').strip().lower()
+    if not state:
+        return True
+    return is_active_sub(sub) or state in ('n', 'r')
+
+
 class API:
     def __init__(self, plugin): self.plugin = plugin
 
@@ -122,7 +174,8 @@ class API:
             ('GET','health',self.health), ('GET','capabilities',self.capabilities),
             ('GET','settings',self.settings), ('PUT','settings',self.settings_update),
             ('POST','settings',self.settings_update), ('GET','libraries',self.libraries),
-            ('GET','reports/summary',self.report_summary), ('GET','reports/groups',self.groups),
+            ('GET','reports/summary',self.report_summary), ('GET','reports/catalog',self.report_catalog),
+            ('GET','reports/groups',self.groups),
             ('GET','reports/validation',self.report_validation),
             ('GET','reports/groups/{key}',self.group), ('GET','units/{key}/evidence',self.evidence),
             ('GET','units/{key}/versions',self.versions),
@@ -132,7 +185,9 @@ class API:
             ('POST','action-plans',self.prepare), ('GET','action-plans/{record_id}',self.plan_get),
             ('POST','actions',self.confirm), ('GET','actions',self.actions), ('GET','actions/{record_id}',self.action_get),
             ('POST','actions/{record_id}/controls',self.action_control),
-            ('GET','ignore-rules',self.rules), ('POST','ignore-rules',self.rule_add), ('DELETE','ignore-rules/{record_id}',self.rule_delete),
+            ('POST','quick-subscribe',self.quick_subscribe),
+            ('GET','ignore-rules',self.rules), ('POST','ignore-rules',self.rule_add),
+            ('POST','ignore-rules/batch',self.rule_add_batch), ('DELETE','ignore-rules/{record_id}',self.rule_delete),
             ('GET','todos',self.todos), ('POST','todos',self.todo_add),
             ('PATCH','todos/{record_id}',self.todo_patch), ('POST','todos/{record_id}',self.todo_patch),
             ('DELETE','todos/{record_id}',self.todo_delete),
@@ -188,24 +243,235 @@ class API:
     def libraries(self, user=Depends(get_current_active_superuser)):
         actor(user); return response((self.store.get('state','active') or {}).get('libraries',[]))
 
+    def _invalidate_ignore_caches(self):
+        if hasattr(self.plugin, 'bump_ignore_revision'):
+            self.plugin.bump_ignore_revision()
+        elif isinstance(getattr(self.plugin, 'context', None), dict):
+            self.plugin.context['ignore_revision'] = int(self.plugin.context.get('ignore_revision', 1)) + 1
+        self.plugin._summary_cache = None
+        self.plugin._catalog_cache = None
+        self.plugin._raw_groups_cache = None
+
     def _prepare_groups(self, groups, active):
         rules = self.store.list_all('rules')
+        group_rule_targets = {
+            r['target'] for r in rules
+            if r.get('active', True) and r.get('kind') in ('collection', 'season')
+        }
         for group in groups:
+            group_ignored = group['key'] in group_rule_targets
             for row in group['rows']:
-                row['ignored'] = is_ignored(row,rules,group['key'])
+                row.setdefault('covered', False)
+                row['ignored'] = group_ignored or is_ignored(row,rules,group['key'])
                 row['diagnostic_ignored'] = ignored_diagnostics(row,rules)
         coverage = getattr(self.plugin, 'coverage', None)
         coverage_info = coverage.overlay(groups, self.plugin.config.get('mp_overlay_ttl_seconds', 60)) if coverage else None
         for group in groups:
-            group['summary'] = summary(group['rows'], active['metadata_complete'], active['coverage']=='complete')
+            group['summary'] = summary(group['rows'], active.get('metadata_complete', False), active.get('coverage')=='complete')
         return coverage_info
 
     def _groups(self):
         active = self.store.get('state','active')
         if not active: return None, [], None
-        groups = self.store.list('groups:'+active['generation'],100000)
+        gen = active['generation']
+        cached = getattr(self.plugin, '_raw_groups_cache', None)
+        if cached and cached[0] == gen:
+            raw_groups = cached[1]
+        else:
+            raw_groups = self.store.list('groups:'+gen, 100000)
+            self.plugin._raw_groups_cache = (gen, raw_groups)
+        groups = [dict(g, rows=[dict(r) for r in g.get('rows', [])]) for g in raw_groups]
         coverage_info = self._prepare_groups(groups, active)
         return active, groups, coverage_info
+
+    @guarded
+    def report_catalog(self, user=Depends(get_current_active_superuser)):
+        actor(user)
+        active = self.store.get('state', 'active')
+        if not active:
+            return response({'generation': None, 'report': None, 'summary': {}, 'items': [], 'coverage': None})
+        coverage = getattr(self.plugin, 'coverage', None)
+        ttl = self.plugin.config.get('mp_overlay_ttl_seconds', 60)
+        if coverage and hasattr(coverage, '_load'):
+            coverage._load(ttl)
+        key = (
+            active.get('generation') if active else None,
+            self.plugin.context.get('ignore_revision'),
+            getattr(coverage, '_at', None),
+            getattr(self.plugin, '_quick_sub_rev', 0),
+        )
+        cached = getattr(self.plugin, '_catalog_cache', None)
+        if cached and cached[0] == key:
+            return response(cached[1])
+        active, groups, coverage_info = self._groups()
+        overall_summary = summary(
+            [r for g in groups if not g.get('historical') for r in g.get('rows', [])],
+            bool(active and active.get('metadata_complete')),
+            bool(active and active.get('coverage') == 'complete'),
+        )
+        raw_subs = getattr(coverage, '_rows', None) or []
+        active_subs = [s for s in raw_subs if _sub_is_active(s)]
+        catalog_items = []
+        for group in groups:
+            rows = group.get('rows') or []
+            first_row = rows[0] if rows else {}
+            is_tv = group['key'].startswith('tv:') or first_row.get('media_type') == 'tv'
+            media_type = 'tv' if is_tv else 'movie'
+            media_source = first_row.get('media_source') or 'themoviedb'
+            if is_tv:
+                group_media_id = str(first_row.get('media_id') or (group['key'].split(':')[1] if ':' in group['key'] else ''))
+            else:
+                group_media_id = str(first_row.get('media_id') or (group['key'].split(':', 1)[1] if ':' in group['key'] else ''))
+            group_year = _extract_year(group)
+            if group_year is None:
+                group_year = _extract_year(first_row)
+            season = group.get('season') if group.get('season') is not None else (first_row.get('season') if is_tv else None)
+            if is_tv:
+                matched_subs = [
+                    sub for sub in active_subs
+                    if sub.get('type') in ('电视剧', 'tv', None)
+                    and str(sub.get('media_id')) == group_media_id
+                    and cov_int(sub.get('season')) == cov_int(season)
+                ]
+            else:
+                movie_ids = {str(r.get('media_id')) for r in rows if r.get('media_id') is not None}
+                if group_media_id:
+                    movie_ids.add(group_media_id)
+                matched_subs = [
+                    sub for sub in active_subs
+                    if sub.get('type') in ('电影', 'movie', None)
+                    and str(sub.get('media_id')) in movie_ids
+                ]
+            matched_subscription_ids = list(dict.fromkeys(
+                sub['id'] for sub in matched_subs if sub.get('id') is not None
+            ))
+
+            def _row_covered(r, _matched=matched_subs, _is_tv=is_tv):
+                if r.get('covered'):
+                    return True
+                if r.get('inventory_state') in ('missing', 'unverified'):
+                    if not _is_tv or r.get('media_type') == 'movie':
+                        return any(
+                            sub.get('type') in ('电影', 'movie', None)
+                            and str(sub.get('media_id')) == str(r.get('media_id'))
+                            for sub in active_subs
+                        )
+                    return any(_episode_covered(r.get('episode'), sub) for sub in _matched)
+                return False
+
+            missing_or_unverified_rows = [
+                r for r in rows
+                if not r.get('ignored')
+                and r.get('eligibility') == 'eligible'
+                and r.get('inventory_state') in ('missing', 'unverified')
+            ]
+            group_covered = bool(
+                missing_or_unverified_rows
+                and all(_row_covered(r) for r in missing_or_unverified_rows)
+            )
+            if is_tv:
+                actionable_targets = (
+                    [{
+                        'key': group['key'],
+                        'media_source': media_source,
+                        'media_type': 'tv',
+                        'media_id': group_media_id,
+                        'title': group.get('title') or first_row.get('title') or '',
+                        'year': first_row.get('year') if first_row.get('year') is not None else group_year,
+                        'season': season,
+                    }]
+                    if missing_or_unverified_rows and not group_covered
+                    else []
+                )
+            else:
+                actionable_targets = [
+                    {
+                        'key': r['key'],
+                        'media_source': r.get('media_source') or 'themoviedb',
+                        'media_type': 'movie',
+                        'media_id': str(r.get('media_id') or ''),
+                        'title': r.get('title') or group.get('title') or '',
+                        'year': r.get('year') if r.get('year') is not None else _extract_year(r),
+                        'season': None,
+                    }
+                    for r in rows
+                    if not r.get('ignored')
+                    and r.get('eligibility') == 'eligible'
+                    and r.get('inventory_state') in ('missing', 'unverified')
+                    and not _row_covered(r)
+                ]
+            catalog_items.append({
+                'key': group['key'],
+                'media_source': media_source,
+                'media_type': media_type,
+                'media_id': group_media_id,
+                'title': group.get('title') or group['key'],
+                'year': group_year,
+                'poster': group.get('poster'),
+                'season': season,
+                'historical': bool(group.get('historical')),
+                'ignored': all(r.get('ignored') for r in rows) if rows else False,
+                'summary': group['summary'],
+                'covered': group_covered,
+                'subscription_ids': matched_subscription_ids,
+                'missing_episodes': [
+                    r['episode'] for r in rows
+                    if r.get('episode') is not None
+                    and not r.get('ignored')
+                    and r.get('eligibility') == 'eligible'
+                    and r.get('inventory_state') == 'missing'
+                ],
+                'unverified_episodes': [
+                    r['episode'] for r in rows
+                    if r.get('episode') is not None
+                    and not r.get('ignored')
+                    and r.get('eligibility') == 'eligible'
+                    and r.get('inventory_state') == 'unverified'
+                ],
+                'owned_episodes': [
+                    r['episode'] for r in rows
+                    if r.get('episode') is not None
+                    and r.get('inventory_state') == 'owned'
+                ],
+                'movies': [
+                    {
+                        'key': r['key'],
+                        'media_source': r.get('media_source') or 'themoviedb',
+                        'media_type': 'movie',
+                        'media_id': str(r.get('media_id') or ''),
+                        'title': r.get('title') or '',
+                        'year': r.get('year') if r.get('year') is not None else _extract_year(r),
+                        'poster': r.get('poster'),
+                        'inventory_state': r.get('inventory_state'),
+                        'eligibility': r.get('eligibility'),
+                        'ignored': bool(r.get('ignored')),
+                        'covered': _row_covered(r),
+                        'subscription_ids': list(dict.fromkeys(
+                            sub['id'] for sub in active_subs
+                            if sub.get('type') in ('电影', 'movie', None)
+                            and str(sub.get('media_id')) == str(r.get('media_id'))
+                            and sub.get('id') is not None
+                        )),
+                    }
+                    for r in rows if r.get('media_type') == 'movie'
+                ],
+                'actionable_targets': actionable_targets,
+            })
+        key = (
+            active.get('generation') if active else None,
+            self.plugin.context.get('ignore_revision'),
+            getattr(coverage, '_at', None),
+            getattr(self.plugin, '_quick_sub_rev', 0),
+        )
+        result = {
+            'generation': active['generation'],
+            'report': active,
+            'summary': overall_summary,
+            'items': catalog_items,
+            'coverage': coverage_info,
+        }
+        self.plugin._catalog_cache = (key, result)
+        return response(result)
 
     @guarded
     def report_summary(self, user=Depends(get_current_active_superuser)):
@@ -387,6 +653,125 @@ class API:
         return response(self.plugin.action_service.reconcile(who,record_id))
 
     @guarded
+    def quick_subscribe(self, body: QuickSubscribeInput, user=Depends(get_current_active_superuser)):
+        who = actor(user)
+        if not self.plugin.config.get('subscription_enabled'):
+            raise DomainError('CAPABILITY_UNAVAILABLE', '请先在设置中启用允许创建订阅')
+        unique_targets = []
+        seen = set()
+        for t in body.targets:
+            norm_source = 'themoviedb' if t.media_source in ('tmdb', 'themoviedb', '') else t.media_source
+            norm_season = int(t.season) if (t.media_type == 'tv' and t.season is not None) else None
+            dedup_key = (norm_source, t.media_type, str(t.media_id), norm_season)
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                unique_targets.append((t, norm_source, norm_season))
+        coverage = getattr(self.plugin, 'coverage', None)
+        reader = getattr(coverage, 'reader', None)
+        all_subs = None
+        if reader and hasattr(reader, 'list_all'):
+            try:
+                all_subs = [s for s in (reader.list_all() or []) if _sub_is_active(s)]
+            except Exception:
+                all_subs = []
+        created, skipped, failed = 0, 0, 0
+        results = []
+        for t, norm_source, norm_season in unique_targets:
+            best_version = 1 if (body.intent == 'upgrade' or t.best_version) else 0
+            options = {
+                'title': t.title,
+                'year': str(t.year) if t.year not in (None, '') else None,
+                'media_source': norm_source,
+                'media_id': str(t.media_id),
+                'season': norm_season,
+                'best_version': best_version,
+                'best_version_full': 0,
+            }
+            if body.intent == 'fill_gap':
+                existing = None
+                if all_subs is not None:
+                    for sub in all_subs:
+                        if str(sub.get('media_source') or 'themoviedb') != options['media_source']:
+                            continue
+                        if str(sub.get('media_id')) != options['media_id']:
+                            continue
+                        if t.media_type == 'movie' and sub.get('type') in ('电影', 'movie', None):
+                            existing = sub
+                            break
+                        if t.media_type == 'tv' and sub.get('type') in ('电视剧', 'tv', None) and cov_int(sub.get('season')) == options['season']:
+                            existing = sub
+                            break
+                elif reader and hasattr(reader, 'matching'):
+                    try:
+                        matches = [
+                            s for s in (reader.matching({
+                                'media_source': options['media_source'],
+                                'media_type': t.media_type,
+                                'media_id': options['media_id'],
+                                'season': options['season'],
+                            }) or [])
+                            if _sub_is_active(s)
+                        ]
+                        if matches:
+                            existing = matches[0]
+                    except Exception:
+                        existing = None
+                if existing is not None:
+                    results.append({
+                        'target': options,
+                        'status': 'SKIPPED_EXISTING',
+                        'subscription_id': existing.get('id'),
+                        'message': '已在订阅中',
+                    })
+                    skipped += 1
+                    continue
+            try:
+                if hasattr(self.plugin, 'quick_subscribe_add'):
+                    res = self.plugin.quick_subscribe_add(options, t.media_type, who['name'])
+                else:
+                    from .adapters.host import SubscriptionCreateAdapter
+                    res = SubscriptionCreateAdapter().create_quick(options, t.media_type, who['name'])
+                if isinstance(res, tuple):
+                    sid, msg = res[0], (res[1] if len(res) > 1 else '')
+                else:
+                    sid, msg = res, ''
+                if sid:
+                    results.append({
+                        'target': options,
+                        'status': 'CREATED',
+                        'subscription_id': sid,
+                        'message': msg or '订阅创建成功',
+                    })
+                    created += 1
+                else:
+                    results.append({
+                        'target': options,
+                        'status': 'FAILED',
+                        'subscription_id': None,
+                        'message': msg or '宿主未创建订阅',
+                    })
+                    failed += 1
+            except Exception as exc:
+                logger.warning(f'[MediaGaps] quick_subscribe failed media_id={options["media_id"]} err={exc}')
+                results.append({
+                    'target': options,
+                    'status': 'FAILED',
+                    'subscription_id': None,
+                    'message': str(exc) or '创建订阅异常',
+                })
+                failed += 1
+        if getattr(self.plugin, 'coverage', None):
+            self.plugin.coverage._at = 0.0
+        self.plugin._summary_cache = None
+        self.plugin._catalog_cache = None
+        self.plugin._quick_sub_rev = getattr(self.plugin, '_quick_sub_rev', 0) + 1
+        return response(
+            {'created': created, 'skipped': skipped, 'failed': failed, 'items': results},
+            'OK',
+            f'已创建 {created} 项订阅，跳过 {skipped} 项' + (f'，失败 {failed} 项' if failed else ''),
+        )
+
+    @guarded
     def rules(self,user=Depends(get_current_active_superuser)):
         actor(user); return response(self.store.list_all('rules'))
 
@@ -397,6 +782,8 @@ class API:
         valid=set()
         for g in groups:
             valid.add(('collection',g['key']))
+            if g['key'].startswith('tv:'):
+                valid.add(('season',g['key']))
             for r in g['rows']:
                 title=f"{r['media_source']}:{r['media_type']}:{r['media_id']}"
                 valid.update((('title',title),('unit',r['key'])))
@@ -407,8 +794,30 @@ class API:
         if (body.kind,body.target) not in valid: raise DomainError('INVALID_TARGET')
         record=dict(body.model_dump(),id=uuid.uuid4().hex,active=True,created_at=utcnow())
         with self.store.transaction() as tx: tx.put('rules',record['id'],record)
-        if hasattr(self.plugin, 'bump_ignore_revision'): self.plugin.bump_ignore_revision()
+        self._invalidate_ignore_caches()
         return response(record)
+
+    @guarded
+    def rule_add_batch(self, body: BatchRuleInput, user=Depends(get_current_active_superuser)):
+        actor(user)
+        added = []
+        now = utcnow()
+        with self.store.transaction() as tx:
+            existing = {
+                (r.get('kind'), r.get('target'))
+                for r in tx.list_all('rules')
+                if r.get('active', True)
+            }
+            for item in body.items:
+                pair = (item.kind, item.target)
+                if pair in existing:
+                    continue
+                existing.add(pair)
+                record = dict(item.model_dump(), id=uuid.uuid4().hex, active=True, created_at=now)
+                tx.put('rules', record['id'], record)
+                added.append(record)
+        self._invalidate_ignore_caches()
+        return response({'added': len(added), 'items': added})
 
     @guarded
     def rule_delete(self,record_id:str,user=Depends(get_current_active_superuser)):
@@ -418,7 +827,7 @@ class API:
             if not rule: raise DomainError('NOT_FOUND')
             rule['active']=False
             tx.put('rules',record_id,rule)
-        if hasattr(self.plugin, 'bump_ignore_revision'): self.plugin.bump_ignore_revision()
+        self._invalidate_ignore_caches()
         return response(rule)
 
     @guarded

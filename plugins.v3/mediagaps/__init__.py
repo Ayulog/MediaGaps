@@ -22,7 +22,7 @@ class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
     plugin_desc = 'Emby 跨库库存与缺口核对；个人使用预览版，订阅在明确确认后创建'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.3.2'
+    plugin_version = '0.4.0'
     plugin_author = 'MediaGaps'
     author_url = ''
     plugin_config_prefix = 'mediagaps_'
@@ -52,6 +52,10 @@ class MediaGaps(_PluginBase):
         self.fingerprint = None
         self.config = dict(DEFAULTS)
         self._stopped = True
+        self._summary_cache = None
+        self._catalog_cache = None
+        self._raw_groups_cache = None
+        self._quick_sub_rev = 0
         self._runtime_token = object()
         token = self._runtime_token
         self._worker_lock = Lock()
@@ -155,6 +159,9 @@ class MediaGaps(_PluginBase):
         return required_capabilities(target, intent, selection_mode, full)
 
     def bump_ignore_revision(self):
+        self._summary_cache = None
+        self._catalog_cache = None
+        self._raw_groups_cache = None
         if not self.store: return
         with self.store.transaction() as tx:
             revisions = tx.get('state', 'revisions', {}) or {}
@@ -199,14 +206,23 @@ class MediaGaps(_PluginBase):
     def recheck(self, actor, target, intent):
         return self.preflight.check(actor, target, intent)
 
+    def quick_subscribe_add(self, options, media_type, username):
+        return SubscriptionCreateAdapter().create_quick(options, media_type, username)
+
     def _next_delay(self):
         try:
             tasks = self.store.list_all('tasks')
             plans = self.store.list_all('plans')
+            actions = self.store.list_all('actions')
         except Exception:
             return 30
         busy = any(t.get('state') in ('QUEUED', 'RUNNING', 'PAUSED') for t in tasks)
         busy = busy or any(p.get('state') == 'BUILDING' for p in plans)
+        busy = busy or any(
+            item.get('state') == 'QUEUED'
+            for a in actions
+            for item in (a.get('items') or [])
+        )
         # One bounded upstream call per second is the configured emby_rpm
         # budget; the old 5s floor made a full two-pass recheck unnecessarily
         # slow on a 15k-item library.

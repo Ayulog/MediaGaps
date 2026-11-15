@@ -161,4 +161,162 @@ class APITests(unittest.TestCase):
         self.assertEqual(group['summary']['missing'],1)
         self.assertEqual(group['summary']['actionable'],1)
 
+    def test_report_catalog_empty_and_populated_with_cache(self):
+        from mediagaps.services.coverage import SubscriptionCoverage
+        empty=self.client.get('/v1/reports/catalog',headers=self.headers).json()['data']['result']
+        self.assertIsNone(empty['generation'])
+        self.assertEqual(empty['items'],[])
+        class Reader:
+            rows=[{'id':42,'media_source':'themoviedb','media_id':'102','type':'电影','season':None,'state':'订阅中'},
+                  {'id':99,'media_source':'themoviedb','media_id':'200','type':'电视剧','season':1,'state':'订阅中'}]
+            def list_all(self): return list(self.rows)
+        self.plugin.coverage=SubscriptionCoverage(Reader())
+        with self.store.transaction() as tx:
+            tx.put('state','active',{'generation':'g1','inventory_generation':'g1','metadata_complete':True,
+                'coverage':'complete','libraries':[]})
+            tx.put('groups:g1','collection:10',{'key':'collection:10','title':'测试合集','poster':'/col.jpg','historical':False,
+                'rows':[
+                    {'key':'themoviedb:movie:101','media_source':'themoviedb','media_type':'movie','media_id':'101',
+                     'title':'第一部','year':2020,'poster':'/m1.jpg','season':None,'episode':None,
+                     'inventory_state':'owned','eligibility':'eligible','evidence_refs':[{'item_id':'1'}]},
+                    {'key':'themoviedb:movie:102','media_source':'themoviedb','media_type':'movie','media_id':'102',
+                     'title':'第二部','year':2022,'poster':'/m2.jpg','season':None,'episode':None,
+                     'inventory_state':'missing','eligibility':'eligible','absence_evidence':{'method':'two_pass'}},
+                    {'key':'themoviedb:movie:103','media_source':'themoviedb','media_type':'movie','media_id':'103',
+                     'title':'第三部','year':2024,'poster':'/m3.jpg','season':None,'episode':None,
+                     'inventory_state':'unverified','eligibility':'eligible'},
+                ]})
+            tx.put('groups:g1','tv:200:1',{'key':'tv:200:1','title':'测试剧集','poster':'/tv.jpg','season':1,'historical':False,
+                'rows':[
+                    {'key':'themoviedb:tv:200:1:1','media_source':'themoviedb','media_type':'tv','media_id':'200',
+                     'title':'测试剧集','date':'2023-01-01','season':1,'episode':1,
+                     'inventory_state':'owned','eligibility':'eligible'},
+                    {'key':'themoviedb:tv:200:1:2','media_source':'themoviedb','media_type':'tv','media_id':'200',
+                     'title':'测试剧集','date':'2023-01-08','season':1,'episode':2,
+                     'inventory_state':'missing','eligibility':'eligible'},
+                ]})
+        res=self.client.get('/v1/reports/catalog',headers=self.headers).json()['data']['result']
+        self.assertEqual(res['generation'],'g1')
+        self.assertEqual(len(res['items']),2)
+        by_key={item['key']:item for item in res['items']}
+        col=by_key['collection:10']
+        self.assertEqual(col['media_type'],'movie')
+        self.assertFalse(col['covered'])
+        self.assertEqual(col['subscription_ids'],[42])
+        self.assertEqual(len(col['movies']),3)
+        self.assertEqual([t['media_id'] for t in col['actionable_targets']],['103'])
+        tv=by_key['tv:200:1']
+        self.assertEqual(tv['media_type'],'tv')
+        self.assertEqual(tv['year'],2023)
+        self.assertTrue(tv['covered'])
+        self.assertEqual(tv['subscription_ids'],[99])
+        self.assertEqual(tv['owned_episodes'],[1])
+        self.assertEqual(tv['missing_episodes'],[2])
+        self.assertEqual(tv['actionable_targets'],[])
+        self.assertIsNotNone(getattr(self.plugin,'_catalog_cache',None))
+        self.assertIsNotNone(getattr(self.plugin,'_raw_groups_cache',None))
+
+    def test_quick_subscribe_dedup_skip_create_and_partial_failure(self):
+        from mediagaps.services.coverage import SubscriptionCoverage
+        self.plugin.config['subscription_enabled']=False
+        disabled=self.client.post('/v1/quick-subscribe',headers=self.headers,json={
+            'intent':'fill_gap','targets':[{'media_type':'movie','media_id':'101','title':'第一部'}]}).json()
+        self.assertFalse(disabled['success'])
+        self.assertEqual(disabled['data']['code'],'CAPABILITY_UNAVAILABLE')
+        self.plugin.config['subscription_enabled']=True
+        class Reader:
+            def list_all(self):
+                return [{'id':11,'media_source':'themoviedb','media_id':'101','type':'电影','season':None,'state':'订阅中'}]
+        self.plugin.coverage=SubscriptionCoverage(Reader())
+        self.plugin.coverage._at=999.0
+        self.plugin._catalog_cache=('k',{})
+        self.plugin._summary_cache=('k',{})
+        calls=[]
+        def fake_add(options,media_type,username):
+            calls.append((options,media_type,username))
+            if options['media_id']=='500':
+                raise RuntimeError('upstream timeout')
+            if options['media_id']=='400':
+                return (None,'未识别到媒体信息')
+            return (88,'成功')
+        self.plugin.quick_subscribe_add=fake_add
+        payload={
+            'intent':'fill_gap',
+            'targets':[
+                {'media_source':'tmdb','media_type':'movie','media_id':101,'title':'已存在电影','year':2020},
+                {'media_source':'themoviedb','media_type':'movie','media_id':'101','title':'重复电影','year':'2020'},
+                {'media_source':'themoviedb','media_type':'tv','media_id':202,'title':'新剧集','year':2024,'season':2,'extra_field':'ignored'},
+                {'media_source':'themoviedb','media_type':'movie','media_id':'400','title':'失败电影1'},
+                {'media_source':'themoviedb','media_type':'movie','media_id':'500','title':'异常电影2'},
+            ],
+        }
+        resp=self.client.post('/v1/quick-subscribe',headers=self.headers,json=payload).json()
+        self.assertTrue(resp['success'],resp)
+        result=resp['data']['result']
+        self.assertEqual(result['created'],1)
+        self.assertEqual(result['skipped'],1)
+        self.assertEqual(result['failed'],2)
+        self.assertEqual(len(result['items']),4)
+        self.assertEqual(result['items'][0]['status'],'SKIPPED_EXISTING')
+        self.assertEqual(result['items'][0]['subscription_id'],11)
+        self.assertEqual(result['items'][1]['status'],'CREATED')
+        self.assertEqual(result['items'][1]['subscription_id'],88)
+        self.assertEqual(result['items'][1]['target']['season'],2)
+        self.assertEqual(result['items'][1]['target']['best_version'],0)
+        self.assertEqual(len(calls),3)
+        self.assertEqual(self.plugin.coverage._at,0.0)
+        self.assertIsNone(self.plugin._catalog_cache)
+        self.assertIsNone(self.plugin._summary_cache)
+        self.assertEqual(self.plugin._quick_sub_rev,1)
+
+    def test_ignore_rules_batch_deduplicates_and_updates_catalog(self):
+        with self.store.transaction() as tx:
+            tx.put('state','active',{'generation':'g','inventory_generation':'g','metadata_complete':True,
+                'coverage':'complete','libraries':[]})
+            tx.put('groups:g','collection:1',{'key':'collection:1','title':'合集1','rows':[{
+                'key':'themoviedb:movie:1','media_source':'themoviedb','media_type':'movie','media_id':'1',
+                'season':None,'episode':None,'inventory_state':'missing','eligibility':'eligible'}]})
+            tx.put('groups:g','tv:2:1',{'key':'tv:2:1','title':'剧集2','season':1,'rows':[{
+                'key':'themoviedb:tv:2:1:1','media_source':'themoviedb','media_type':'tv','media_id':'2',
+                'season':1,'episode':1,'inventory_state':'missing','eligibility':'eligible'}]})
+        first=self.client.post('/v1/ignore-rules/batch',headers=self.headers,json={
+            'items':[
+                {'kind':'collection','target':'collection:1','reason':'batch'},
+                {'kind':'collection','target':'collection:1','reason':'dup'},
+                {'kind':'season','target':'tv:2:1','reason':'season group key'},
+            ]}).json()['data']['result']
+        self.assertEqual(first['added'],2)
+        second=self.client.post('/v1/ignore-rules/batch',headers=self.headers,json={
+            'items':[{'kind':'collection','target':'collection:1'}]}).json()['data']['result']
+        self.assertEqual(second['added'],0)
+        cat=self.client.get('/v1/reports/catalog',headers=self.headers).json()['data']['result']
+        self.assertTrue(all(item['ignored'] for item in cat['items']))
+        self.assertTrue(all(item['actionable_targets']==[] for item in cat['items']))
+
+    def test_next_delay_busy_when_action_has_queued_item(self):
+        import importlib.util
+        sys.modules.setdefault('app', types.ModuleType('app'))
+        sys.modules.setdefault('app.sdk', types.ModuleType('app.sdk'))
+        sys.modules.setdefault('app.sdk.plugin', types.SimpleNamespace(_PluginBase=object))
+        sys.modules.setdefault('app.sdk.logging', types.SimpleNamespace(logger=Mock()))
+        spec = importlib.util.spec_from_file_location(
+            'mediagaps',
+            str(bootstrap.ROOT / 'plugins.v3' / 'mediagaps' / '__init__.py'),
+            submodule_search_locations=[str(bootstrap.ROOT / 'plugins.v3' / 'mediagaps')],
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        plugin = mod.MediaGaps()
+        plugin.store = self.store
+        plugin.context = dict(self.context)
+        self.assertEqual(plugin._next_delay(), 30)
+        with self.store.transaction() as tx:
+            tx.put('actions', 'a1', {'id': 'a1', 'items': [{'state': 'QUEUED'}]})
+        self.assertEqual(plugin._next_delay(), 1)
+        plugin._catalog_cache = ('k', {})
+        plugin._raw_groups_cache = ('g', [])
+        plugin.bump_ignore_revision()
+        self.assertIsNone(plugin._catalog_cache)
+        self.assertIsNone(plugin._raw_groups_cache)
+
 if __name__=='__main__':unittest.main()
