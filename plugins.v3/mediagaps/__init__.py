@@ -22,7 +22,7 @@ class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
     plugin_desc = 'Emby 跨库库存与缺口核对；个人使用预览版，订阅在明确确认后创建'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.3.1'
+    plugin_version = '0.3.2'
     plugin_author = 'MediaGaps'
     author_url = ''
     plugin_config_prefix = 'mediagaps_'
@@ -80,6 +80,13 @@ class MediaGaps(_PluginBase):
                 tx.put('state', 'context', self.context)
                 tx.put('state', 'revisions', {'policy': policy_revision, 'scope': scope_revision,
                                               'ignore': ignore_revision})
+                # Upgrade 0.3.0 snapshots that left a stale poll flag behind
+                # after an authoritative reconcile_required=false publish.
+                authoritative = tx.get('state', 'reconcile_required', {}) or {}
+                poll_state = tx.get('state', 'poll_state', {}) or {}
+                if not authoritative.get('required') and (poll_state.get('reconcile_required') or {}).get('required'):
+                    poll_state['reconcile_required'] = {'required': False, 'reason': 'STALE_FLAG_REPAIRED'}
+                    tx.put('state', 'poll_state', poll_state)
             self.ledger = Ledger(self.store, ttl=self.config['plan_ttl_seconds'])
             stage = time.perf_counter()
             self.ledger.recover()
@@ -200,7 +207,10 @@ class MediaGaps(_PluginBase):
             return 30
         busy = any(t.get('state') in ('QUEUED', 'RUNNING', 'PAUSED') for t in tasks)
         busy = busy or any(p.get('state') == 'BUILDING' for p in plans)
-        return 5 if busy else 30
+        # One bounded upstream call per second is the configured emby_rpm
+        # budget; the old 5s floor made a full two-pass recheck unnecessarily
+        # slow on a 15k-item library.
+        return 1 if busy else 30
 
     def ensure_scheduled(self):
         if self._stopped: return

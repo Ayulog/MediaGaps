@@ -26,9 +26,26 @@ READ_ONLY_HOST_TRANSITIONS = {
 def compatible_recheck_context(old, current):
     if old == current:
         return True
-    return ((old.get('host_fingerprint'), current.get('host_fingerprint')) in READ_ONLY_HOST_TRANSITIONS
+    if ((old.get('host_fingerprint'), current.get('host_fingerprint')) in READ_ONLY_HOST_TRANSITIONS
             and {k:v for k,v in old.items() if k!='host_fingerprint'} ==
-                {k:v for k,v in current.items() if k!='host_fingerprint'})
+                {k:v for k,v in current.items() if k!='host_fingerprint'}):
+        return True
+    # Legacy 0.1.x/0.2.x contexts predate scope/policy/ignore revisions.
+    # A full read-only recheck may safely upgrade those contexts: it verifies
+    # server, access and library topology again and publishes under the current
+    # context. Scope identity/revision mismatch is still rejected.
+    if old.get('instance') != current.get('instance'):
+        return False
+    if old.get('contract') != current.get('contract'):
+        return False
+    if old.get('host_fingerprint') != current.get('host_fingerprint'):
+        return False
+    if old.get('scope_id') and current.get('scope_id') and old['scope_id'] != current['scope_id']:
+        return False
+    if old.get('scope_revision') is not None and current.get('scope_revision') is not None \
+            and old['scope_revision'] != current['scope_revision']:
+        return False
+    return True
 
 
 class TargetRecheck:

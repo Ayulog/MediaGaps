@@ -69,7 +69,7 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
 </script>
 
 <template><main class="mg-page">
-  <header class="mg-header"><div><span class="mg-eyebrow">EMBY INVENTORY</span><h1>MediaGaps <small>V0.10 本地验收 0.3.1</small></h1><p>从已有收藏出发，看清媒体库存与待核实的缺口。</p></div><div class="mg-toolbar"><button :disabled="busy" @click="run(refresh)">刷新报告</button><button class="mg-primary" :disabled="busy||!health?.enabled" @click="startScan">开始扫描</button><button :disabled="busy||!health?.enabled||!report?.report" @click="startPoll">立即轮询</button><button :disabled="busy||!health?.enabled||!report?.report" @click="startRecheck">复查待核实目标</button></div></header>
+  <header class="mg-header"><div><span class="mg-eyebrow">EMBY INVENTORY</span><h1>MediaGaps <small>V0.10 本地验收 0.3.2</small></h1><p>从已有收藏出发，看清媒体库存与待核实的缺口。</p></div><div class="mg-toolbar"><button :disabled="busy" @click="run(refresh)">刷新报告</button><button class="mg-primary" :disabled="busy||!health?.enabled" @click="startScan">开始扫描</button><button :disabled="busy||!health?.enabled||!report?.report" @click="startPoll">立即轮询</button><button :disabled="busy||!health?.enabled||!report?.report" @click="startRecheck">复查待核实目标</button></div></header>
   <p class="mg-notice">确定缺口仅来自完整只读复查；身份和编号不可靠的目标保留待核实。订阅创建关闭；已入库不代表 STRM 可播放。</p>
   <p v-if="error" role="alert" class="mg-error">{{error}}</p>
   <nav class="mg-tabs" aria-label="功能导航"><button v-for="t in [['overview','总览'],['movies','电影与剧集'],['validation','报告核验'],['diagnostics','问题诊断'],['suspects','疑点清单'],['work','待办与操作'],['ignore','忽略规则'],['settings','设置'],['health','运行健康']]" :key="t[0]" :aria-current="tab===t[0]?'page':undefined" @click="changeTab(t[0])">{{t[1]}}</button></nav>

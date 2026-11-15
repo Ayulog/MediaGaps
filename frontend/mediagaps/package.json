@@ -1,6 +1,6 @@
 {
   "name": "mediagaps-frontend",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "scripts": {"build": "vue-tsc --noEmit && vite build", "check:css": "node scripts/check-css.mjs"},

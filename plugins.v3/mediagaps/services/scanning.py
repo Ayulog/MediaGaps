@@ -540,6 +540,12 @@ class ScanService:
                     else:
                         tx.put('state', 'reconcile_required', {'required': True,
                                  'reason': 'TARGET_REFRESH_METADATA_PENDING'})
+                    # poll_state is a read-only progress snapshot; keeping a
+                    # stale reconcile flag here would restart a full recheck
+                    # forever even after the authoritative state was cleared.
+                    poll_state = tx.get('state', 'poll_state', {}) or {}
+                    poll_state['reconcile_required'] = {'required': False}
+                    tx.put('state', 'poll_state', poll_state)
             task['state'] = 'SUCCEEDED'
             task['phase'] = 'done'
         task['requests'] += int(phase in ('discover', 'libraries', 'inventory', 'metadata', 'changed', 'identity'))

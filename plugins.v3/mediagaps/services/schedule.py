@@ -45,7 +45,8 @@ class ScanScheduler:
             return None
         now = datetime.now(timezone.utc)
         poll_state = self.store.get('state', 'poll_state', {}) or {}
-        if (poll_state.get('reconcile_required') or {}).get('required'):
+        authoritative = self.store.get('state', 'reconcile_required', {}) or {}
+        if (authoritative.get('required')):
             return 'reconcile'
         if poll_state.get('server_id') and active.get('server'):
             if poll_state['server_id'] != (active.get('server') or {}).get('id'):
