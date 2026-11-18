@@ -91,6 +91,15 @@ class Store:
         with self.engine.connect() as conn:
             return Transaction(self, conn).namespaces()
 
+    def records_with_prefixes(self, ns, prefixes):
+        from sqlalchemy import or_
+        t = self.records
+        query = select(t.c.key, t.c.data).where(t.c.namespace == ns,
+                or_(*(t.c.key.startswith(prefix) for prefix in prefixes))).order_by(t.c.key)
+        with self.engine.connect() as conn:
+            for key, data in conn.execute(query):
+                yield key, json.loads(data)
+
     def keys(self, ns):
         with self.engine.connect() as conn:
             return Transaction(self, conn).keys(ns)

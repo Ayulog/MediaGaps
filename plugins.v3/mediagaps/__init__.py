@@ -22,7 +22,7 @@ class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
     plugin_desc = 'Emby 跨库库存与缺口核对；个人使用预览版，订阅在明确确认后创建'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.4.1'
+    plugin_version = '0.4.4'
     plugin_author = 'MediaGaps'
     author_url = ''
     plugin_config_prefix = 'mediagaps_'

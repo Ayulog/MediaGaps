@@ -47,7 +47,7 @@ function synthetic(count = 2590) {
       summary: { expected: 8, owned: 7, missing: 1, unverified: 0, completion: .875, actionable: 1 },
       actionable_targets: [target] }
   })
-  return { generation: 'dom-fixture', report: { generation: 'dom-fixture', observed_at: '2026-11-16T00:00:00Z', metadata_complete: true },
+  return { presentation_version: 1, generation: 'dom-fixture', report: { generation: 'dom-fixture', observed_at: '2026-11-16T00:00:00Z', metadata_complete: true },
     summary: { expected: count * 8, owned: count * 7, missing: count }, items,
     coverage: { status: 'fresh', refresh_pending: false } }
 }
@@ -82,7 +82,7 @@ function mount(handlers = {}) {
   const calls = []
   const api = {
     async get(url) {
-      const route = url.split('/v1/')[1]; calls.push(['get', route])
+      const route = url.split('/v1/')[1] ?? url; calls.push(['get', route])
       if (handlers.get) { const value = handlers.get(route); if (value !== undefined) return value }
       if (route === 'reports/catalog') return envelope(fixture)
       if (route === 'scans') return envelope([])
@@ -159,6 +159,25 @@ try {
     assert.match(mounted.element.querySelector('.mg-read-status').textContent + mounted.element.textContent, /排队中/)
   })
 
+  await check('a filtered collection submits only its matching movie', async () => {
+    const movies = [1,2].map(id => ({key:'themoviedb:movie:'+id,media_type:'movie',media_id:String(id),
+      title:'系列 '+id,year:2024,vote_average:id===1?9:7,vote_count:150,eligibility:'eligible',inventory_state:'missing'}))
+    const catalog = {...synthetic(1), items:[{key:'collection:4',title:'系列',media_type:'movie',movies,
+      summary:{expected:2,missing:2,owned:0,completion:0},actionable_targets:movies}]}
+    mount({get: route => route === 'reports/catalog' ? envelope(catalog) : undefined,
+      post:(route,body) => {
+        assert.equal(route,'quick-subscribe')
+        assert.deepEqual(body.targets.map(t=>t.media_id),['1'])
+        return envelope({items:body.targets.map(target=>({target,status:'CREATED'}))})
+      }})
+    await settle(); await click('更多筛选')
+    const field = mounted.element.querySelector('input[step="0.1"]')
+    field.value = '8'; field.dispatchEvent(new Event('input',{bubbles:true})); await settle()
+    assert.match(mounted.element.querySelector('.mg-card').textContent,/共 2 部，1 部符合条件/)
+    await click('全选当前结果'); await click('一键批量补缺')
+    assert.equal(mounted.calls.filter(c=>c[0]==='post').length,1)
+  })
+
   await check('201 selected targets submit in batches of 20 and show individual results', async () => {
     const catalog = synthetic(201)
     mount({ get: route => route === 'reports/catalog' ? envelope(catalog) : undefined,
@@ -173,6 +192,60 @@ try {
     assert.equal(new Set(requests.map(c => c[3].headers['Idempotency-Key'])).size, 11)
     assert.equal(new Set(requests.flatMap(c => c[2].targets.map(t => t.key))).size, 201)
     assert.match(mounted.element.querySelector('.mg-operation-results').textContent, /创建 201/)
+  })
+
+  await check('legacy report upgrades visible posters and scores, using one read for all members', async () => {
+    const movies = [1,2].map(id => ({ key:'themoviedb:movie:'+id, media_type:'movie', media_id:String(id),
+      title:'电影 '+id, inventory_state:'missing', eligibility:'eligible' }))
+    const catalog = {...synthetic(1), items:[{key:'collection:4',title:'系列',media_type:'movie',movies,
+      summary:{expected:2,missing:2,owned:0,completion:0},actionable_targets:movies}]}
+    mount({get: route => route === 'reports/catalog' ? envelope(catalog) :
+      route === 'reports/presentation' ? envelope({}) :
+      decodeURIComponent(route) === 'reports/presentation/collection:4' ? envelope({
+        'movie:1':{poster:'https://image.tmdb.org/t/p/original/x.jpg',vote_average:6.7,vote_count:10},
+        'movie:2':{poster:null,vote_average:0,vote_count:0}}) : undefined})
+    await settle(); await new Promise(resolve => setTimeout(resolve, 450)); await settle()
+    const card = mounted.element.querySelector('.mg-card')
+    assert.equal(card.querySelector('.mg-poster-rating').textContent, 'TMDB 最高 6.7')
+    const poster = 'https://image.tmdb.org/t/p/w500/x.jpg'
+    const shared = '/api/v1/system/img/1?imgurl=' + encodeURIComponent(poster) + '&cache=true'
+    assert.equal(card.querySelector('img').getAttribute('src'), shared)
+    card.querySelector('img').dispatchEvent(new Event('error')); await settle()
+    assert.equal(card.querySelector('img').getAttribute('src'), poster)
+    card.querySelector('img').dispatchEvent(new Event('error')); await settle()
+    assert.equal(card.querySelector('img'), null)
+    await click('详情',card)
+    assert.match(mounted.element.querySelector('.mg-detail-movies').textContent,/TMDB 6\.7/)
+    assert.equal(mounted.element.querySelector('.mg-detail-movies img').getAttribute('src'), shared)
+    assert.match(mounted.element.querySelector('.mg-detail-movies').textContent,/暂无评分/)
+    assert.equal(mounted.calls.filter(c=>decodeURIComponent(c[1]).endsWith('presentation/collection:4')).length,1)
+  })
+
+  await check('older running backend serves individual cards from MoviePilot metadata', async () => {
+    const flag = process.argv.indexOf('--artwork-fixture')
+    const movie = { key:'themoviedb:movie:14620', media_source:'themoviedb', media_type:'movie', media_id:'14620',
+      title:'蝴蝶效应２', eligibility:'eligible', inventory_state:'missing' }
+    const data = flag >= 0 ? JSON.parse(await readFile(process.argv[flag+1],'utf8')) : {
+      report:{report:{generation:'old'},items:[{key:'collection:52749',title:'系列',media_type:'movie',
+        movies:[movie],summary:{expected:1,missing:1,owned:0,completion:0},actionable_targets:[movie]}]},
+      native:{'tmdb/collection/52749?page=1&count=100':[{media_id:'14620',poster_path:'/x.jpg',vote_average:5,vote_count:1052}]},
+      expected:{'蝴蝶效应２':{score:'TMDB 5.0',poster:'https://image.tmdb.org/t/p/w500/x.jpg'}}}
+    mount({get: route => route === 'system/global?token=moviepilot' ? {data:{GLOBAL_IMAGE_CACHE:true}} :
+      route === 'reports/catalog' ? envelope(data.report) :
+      route in data.native ? {success:true,data:data.native[route]} : undefined})
+    await settle(); await select('媒体类型','movie')
+    const expected = Object.entries(data.expected)
+    const matches = () => {
+      const cards = [...mounted.element.querySelectorAll('.mg-card')]
+      return expected.every(([title, meta]) => {
+        const card = cards.find(c => c.querySelector('h3')?.textContent === title)
+        return card?.querySelector('.mg-poster-rating')?.textContent === meta.score &&
+          card.querySelector('.mg-poster img')?.getAttribute('src') === '/api/v1/system/cache/image?url=' + encodeURIComponent(meta.poster)
+      })
+    }
+    for (let n=0;n<60 && !matches();n++) { await new Promise(resolve=>setTimeout(resolve,100)); await settle() }
+    assert.ok(matches(), 'each requested card has its own poster and TMDB score')
+    assert.equal(mounted.calls.filter(c=>c[0]==='post').length,0)
   })
 
   console.log(JSON.stringify({ kind: 'offline_mounted_vue_dom', real_browser_paint: false,

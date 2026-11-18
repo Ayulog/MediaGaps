@@ -45,6 +45,27 @@ class CatalogQuickTests(unittest.TestCase):
         self.plugin.coverage = value
         return value
 
+    def test_presentation_upgrades_legacy_collection_once_without_changing_report(self):
+        from mediagaps.services.cache import MetadataCache
+        from unittest.mock import Mock
+        self.seed_movie()
+        group = self.store.get('groups:g', 'collection:7')
+        with self.store.transaction() as tx:
+            tx.put('cache:metadata', 'collection:7', {'value': [{'id': '200'}], 'expires_at': 9999999999})
+        adapter = Mock()
+        adapter.collection.return_value = [{'id': '200', 'vote_average': 6.45, 'vote_count': 17, 'poster': '/film.jpg'}]
+        self.plugin.scanner = types.SimpleNamespace(cache=MetadataCache(self.store), metadata_factory=lambda: adapter)
+        def read(path):
+            return self.client.get('/v1/reports/presentation' + path, headers=self.headers).json()['data']['result']
+        self.assertEqual(read(''), {})
+        received = read('/collection:7')
+        self.assertEqual(received['movie:200'], {'vote_average': 6.45, 'vote_count': 17, 'poster': '/film.jpg'})
+        self.assertEqual(read('/collection:7'), received)
+        self.assertEqual(read(''), received)
+        adapter.collection.assert_called_once_with('7')
+        self.assertEqual(self.store.get('groups:g', 'collection:7'), group)
+        self.assertEqual(self.client.get('/v1/reports/presentation/movie:999', headers=self.headers).status_code, 404)
+
     def catalog(self):
         return self.client.get('/v1/reports/catalog', headers=self.headers).json()['data']['result']
 

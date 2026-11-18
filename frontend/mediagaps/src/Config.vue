@@ -12,7 +12,7 @@ const config=ref<any>({
 })
 </script>
 <template><section class="mg-config">
-  <h2>MediaGaps 设置</h2><p>0.4.1 个人使用版；启用后在媒体缺口页面点击“首次扫描”。</p>
+  <h2>MediaGaps 设置</h2><p>0.4.4 个人使用版；启用后在媒体缺口页面点击“首次扫描”。</p>
   <label><input type="checkbox" v-model="config.enabled"> 启用插件</label>
   <label><input type="checkbox" v-model="config.subscription_enabled"> 允许点击补缺 / 洗版后创建订阅</label>
   <label><input type="checkbox" v-model="config.include_specials"> 包含特别篇 Season 0</label>

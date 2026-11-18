@@ -10,7 +10,7 @@ out=ROOT/'dist'
 out.mkdir(exist_ok=True)
 target=out/f'MediaGaps-{version}-repository.zip'
 roots=['plugins.v3','frontend/mediagaps/src','frontend/mediagaps/scripts','tests','scripts','docs','.github']
-files=[ROOT/n for n in ['README.md','CHANGELOG.md','package.v3.json','.gitignore','.gitattributes','frontend/mediagaps/package.json','frontend/mediagaps/pnpm-lock.yaml','frontend/mediagaps/tsconfig.json','frontend/mediagaps/vite.config.ts','frontend/mediagaps/index.html']]
+files=[ROOT/n for n in ['README.md','CHANGELOG.md','package.v3.json','.gitignore','.gitattributes','frontend/mediagaps/package.json','frontend/mediagaps/pnpm-lock.yaml','frontend/mediagaps/pnpm-workspace.yaml','frontend/mediagaps/tsconfig.json','frontend/mediagaps/vite.config.ts','frontend/mediagaps/index.html']]
 for root in roots:
     files.extend(p for p in (ROOT/root).rglob('*') if p.is_file()
                  and '__pycache__' not in p.parts and p.suffix not in ('.pyc','.docx')

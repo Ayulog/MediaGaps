@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, shallowRef, markRaw, reactive, toRefs, computed, watch, onMounted, onUnmounted, nextTick, inject } from 'vue'
 import { client } from './api'
-import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets, uniqueTargets, targetFromItem, targetFromMovie, targetKey, chunkTargets, subscriptionState, numberOrNull, singleMovieCard } from './catalog'
+import PosterImage from './PosterImage'
+import { withPresentation, needsPresentation, readHostPresentation, posterSettings, type PosterSettings, type Presentation } from './presentation'
+import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets, uniqueTargets, targetFromItem, targetFromMovie, targetKey, chunkTargets, subscriptionState, ratingOf, numberOrNull, singleMovieCard } from './catalog'
 import { readCatalogPreview, writeCatalogPreview } from './catalog-cache'
 import { createRefreshCoordinator } from './refresh-coordinator'
 
@@ -25,6 +27,7 @@ const request = (method: string, path: string, body?: unknown, key?: string, tim
   client(props.api, props.pluginId)(method, path, body, key, timeoutMs)
 
 const pageElement = ref<HTMLElement | null>(null)
+const posterConfig = shallowRef<PosterSettings>()
 const theme = ref<'light' | 'dark'>('light')
 const tab = ref<'gaps' | 'ignore' | 'settings'>('gaps')
 const activityCount = ref(0)
@@ -58,10 +61,22 @@ function restoredPreferences() {
 }
 const preferences = reactive(restoredPreferences())
 const { searchQuery, statusFilter, typeFilter, gapFilter, subscriptionFilter, seasonGapFilter,
+  ratingMin, votesMin, unratedOnly, secondarySort, secondaryDirection,
   yearMin, yearMax, completionMin, completionMax, missingMin, groupTvSeasons, sortBy, sortDirection, viewMode } = toRefs(preferences)
+function recentYears(count: number) {
+  const year = new Date().getFullYear()
+  yearMin.value = year - count + 1
+  yearMax.value = year
+}
 const moreFilters = ref(false)
 const catalog = shallowRef<any>(null)
-const catalogItems = shallowRef<AnyItem[]>([])
+const artwork = shallowRef<Presentation>({})
+const catalogItems = computed<AnyItem[]>(() => withPresentation(catalog.value?.items || [], artwork.value))
+const attemptedGroups = new Set<string>()
+let artworkTimer: ReturnType<typeof setTimeout> | undefined
+let artworkBusy = false
+const artworkReady = ref(false)
+let artworkMode = 0
 const catalogRefreshing = ref(false)
 const catalogFetched = ref(false)
 const catalogError = ref('')
@@ -82,6 +97,8 @@ const resultCounts = computed(() => ({
 }))
 
 const detail = shallowRef<any>(null)
+const detailMovies = computed(() => detail.value?.kind === 'movie'
+  ? withPresentation([detail.value.card], artwork.value)[0].movies || [] : [])
 const detailRows = ref<AnyItem[]>([])
 const detailMovieSelection = ref<string[]>([])
 const detailDialog = ref<HTMLDialogElement | null>(null)
@@ -158,7 +175,6 @@ function requireCurrentCatalog() {
 function applyCatalog(result: any, authoritative = true) {
   if (disposed) return
   catalog.value = markRaw(result)
-  catalogItems.value = markRaw(result?.items || [])
   if (authoritative) catalogFetched.value = true
   const valid = new Set(displayItems.value.map(item => item.key))
   selectedKeys.value = selectedKeys.value.filter(key => valid.has(key))
@@ -187,6 +203,11 @@ async function readCatalog(silent: boolean): Promise<void> {
     const result = await request('get', 'reports/catalog', undefined, undefined, 12000)
     if (disposed) return
     applyCatalog(result)
+    if (result?.report && artworkMode !== (result.presentation_version ? 2 : 1)) {
+      artworkMode = result.presentation_version ? 2 : 1
+      if (artworkMode === 2) void loadArtworkIndex()
+      else artworkReady.value = true
+    }
     console.info('[MediaGaps] catalog', { elapsed_ms: Math.round(performance.now() - started), items: result?.items?.length || 0, source: result?.cache?.source || 'server' })
     scheduleCoverageRefresh()
     if (previewTimer) clearTimeout(previewTimer)
@@ -199,7 +220,7 @@ async function readCatalog(silent: boolean): Promise<void> {
 }
 const catalogReads = createRefreshCoordinator(readCatalog, () => disposed)
 function refreshCatalog(silent = false, afterCurrent = false): Promise<void> {
-  if (!silent) coverageRefreshAttempts = 0
+  if (!silent) { coverageRefreshAttempts = 0; attemptedGroups.clear() }
   return catalogReads.refresh(silent, afterCurrent)
 }
 
@@ -212,7 +233,47 @@ const selectedCards = computed(() => displayItems.value.filter(item => selectedK
 const selectedFillTargets = computed(() => collectTargets(selectedCards.value))
 const selectedUpgradeTargets = computed(() => collectTargets(selectedCards.value, true))
 const renderedItems = computed(() => displayItems.value.slice(0, renderLimit.value))
+const ratingQuery = computed(() => numberOrNull(ratingMin.value) !== null || numberOrNull(votesMin.value) !== null ||
+  unratedOnly.value || sortBy.value === 'rating' || secondarySort.value === 'rating')
+const incompleteRatings = computed(() => ratingQuery.value && preparedItems.value.some(card =>
+  (card.media_type === 'tv' ? [card] : card.movies || []).some((row: AnyItem) =>
+    row.vote_count == null && row.vote_average == null && !artwork.value[row.media_type + ':' + row.media_id])))
+function groupKey(card: AnyItem): string {
+  return card.collection_key || card.seasons?.[0]?.key || card.key
+}
+function nextArtworkGroup() {
+  if (tab.value !== 'gaps' || !artworkReady.value || !mutationsReady.value) return
+  const find = (cards: AnyItem[]) => cards.find(card => !attemptedGroups.has(groupKey(card)) && needsPresentation(card, artwork.value, posterConfig.value?.domain))
+  return find(renderedItems.value) || (ratingQuery.value && find(preparedItems.value))
+}
+function scheduleArtwork() {
+  if (disposed || artworkBusy || artworkTimer || !nextArtworkGroup()) return
+  artworkTimer = setTimeout(async () => {
+    artworkTimer = undefined
+    const card = nextArtworkGroup()
+    if (!card || disposed) return
+    const key = groupKey(card)
+    attemptedGroups.add(key)
+    artworkBusy = true
+    try {
+      const rows = artworkMode === 1 ? await readHostPresentation(props.api, key) :
+        await request('get', 'reports/presentation/' + encodeURIComponent(key), undefined, undefined, 20000)
+      if (!disposed) artwork.value = { ...artwork.value, ...rows }
+    } catch { /* Keep the report usable. A manual refresh retries unavailable groups. */ }
+    finally { artworkBusy = false; scheduleArtwork() }
+  }, 300)
+}
+watch([renderedItems, ratingQuery, artworkReady, tab], scheduleArtwork)
+
+async function loadArtworkIndex() {
+  try {
+    const rows = await request('get', 'reports/presentation')
+    if (!disposed) artwork.value = { ...rows, ...artwork.value }
+  } catch { /* Visible cards can still request their individual metadata. */ }
+  finally { if (!disposed) artworkReady.value = true }
+}
 const activeFilterCount = computed(() => [gapFilter.value !== 'all', subscriptionFilter.value !== 'all', seasonGapFilter.value !== 'all',
+  unratedOnly.value, numberOrNull(ratingMin.value) !== null, numberOrNull(votesMin.value) !== null,
   numberOrNull(yearMin.value) !== null, numberOrNull(yearMax.value) !== null,
   numberOrNull(completionMin.value) !== null, numberOrNull(completionMax.value) !== null,
   numberOrNull(missingMin.value) !== null].filter(Boolean).length)
@@ -234,6 +295,10 @@ function clearFilters() {
   Object.assign(preferences, { ...DEFAULT_PREFERENCES, statusFilter: 'all', groupTvSeasons: groupTvSeasons.value,
     viewMode: viewMode.value, sortBy: sortBy.value, sortDirection: sortDirection.value })
 }
+
+// A group key can stay visible while a member filter changes its action targets.
+watch([searchQuery, ratingMin, votesMin, unratedOnly, yearMin, yearMax, gapFilter, subscriptionFilter],
+  () => { selectedKeys.value = [] })
 
 watch(preferences, () => {
   renderLimit.value = 48
@@ -281,8 +346,10 @@ function invertCurrent() {
 
 function clearSelection() { selectedKeys.value = [] }
 
-function posterUrl(value: any) {
-  return typeof value === 'string' && value.startsWith('/') ? `https://image.tmdb.org/t/p/w342${value}` : undefined
+function ratingLabel(card: AnyItem) {
+  const rating = ratingOf(card)
+  if (rating == null) return '暂无评分'
+  return (card.movies?.length > 1 ? 'TMDB 最高 ' : 'TMDB ') + rating.toFixed(1)
 }
 
 function seasonLabel(item: AnyItem) {
@@ -345,6 +412,8 @@ function ignoreItemsForCards(cards: AnyItem[]) {
   for (const card of cards) {
     if (card.isMovieUnit) {
       items.push({ kind: 'unit', target: card.key, reason: '忽略电影' })
+    } else if (card.totalMovies != null) {
+      for (const movie of card.movies) items.push({kind: 'unit', target: movie.key, reason: '忽略匹配电影'})
     } else if (card.isTvGroup) {
       for (const season of card.seasons || []) items.push({ kind: 'season', target: season.key, reason: '批量忽略' })
     } else if (card.media_type === 'tv') {
@@ -828,6 +897,9 @@ function updateTheme(snapshot?: any) {
 }
 
 onMounted(() => {
+  void props.api.get('system/global?token=moviepilot', { timeout: 3000, feedback: 'silent' })
+    .then((data: any) => { posterConfig.value = posterSettings(data) })
+    .catch(() => { posterConfig.value = posterSettings() })
   updateTheme()
   try { themeCleanup = sdk?.environment?.subscribe?.(updateTheme) } catch {}
   themeObserver = new MutationObserver(() => updateTheme())
@@ -839,6 +911,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   disposed = true
+  clearTimeout(artworkTimer)
   for (const timer of [toastTimer, coverageTimer, scanTimer, previewTimer]) if (timer) clearTimeout(timer)
   themeCleanup?.()
   themeObserver?.disconnect()
@@ -850,7 +923,7 @@ onUnmounted(() => {
     <header class="mg-header">
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.4.1</small></h1>
+        <h1>MediaGaps <small>0.4.4</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
@@ -905,6 +978,7 @@ onUnmounted(() => {
             <option value="gaps">全部缺口数量</option>
             <option value="unverified">待核实数量</option>
             <option value="completion">完整率</option>
+            <option value="rating">TMDB 评分</option>
             <option value="year">年份</option>
             <option value="title">片名自然排序</option>
           </select>
@@ -917,6 +991,12 @@ onUnmounted(() => {
         </div>
 
         <div v-if="moreFilters" class="mg-more-filters">
+          <label>第二排序<select v-model="secondarySort"><option value="">无</option><option value="rating">TMDB 评分</option><option value="year">年份</option><option value="title">片名</option></select></label>
+          <label v-if="secondarySort">第二排序方向<select v-model="secondaryDirection"><option value="asc">升序</option><option value="desc">降序</option></select></label>
+          <label>最低 TMDB 评分<input v-model.number="ratingMin" :disabled="unratedOnly" type="number" min="0" max="10" step="0.1" placeholder="不限"></label>
+          <label>最少评分人数<input v-model.number="votesMin" type="number" min="0" step="1" placeholder="不限"></label>
+          <label class="mg-inline-check"><input v-model="unratedOnly" type="checkbox">仅未评分或无评分数据</label>
+          <div><button @click="recentYears(5)">近 5 年</button> <button @click="recentYears(10)">近 10 年</button></div>
           <label>缺口性质<select v-model="gapFilter"><option value="all">不限</option><option value="confirmed">有确定缺失</option><option value="unverified">含待核实</option><option value="verified">无待核实</option></select></label>
           <label>订阅覆盖<select v-model="subscriptionFilter"><option value="all">不限</option><option value="none">未订阅</option><option value="partial">部分覆盖</option><option value="full">全部覆盖 / 已订阅</option></select></label>
           <label>剧集缺口<select v-model="seasonGapFilter"><option value="all">不限</option><option value="whole">含整季确定缺失</option><option value="partial">含部分缺集的季</option></select></label>
@@ -925,7 +1005,7 @@ onUnmounted(() => {
           <label>完整率 ≥ %<input v-model.number="completionMin" type="number" min="0" max="100" placeholder="不限"></label>
           <label>完整率 ≤ %<input v-model.number="completionMax" type="number" min="0" max="100" placeholder="不限"></label>
           <label>确定缺失 ≥<input v-model.number="missingMin" type="number" min="0" placeholder="不限"></label>
-          <p class="mg-filter-note">电影可切换为单片查看；剧集按当前合并方式统计。完整率未知的项目不会被当作 0%。</p>
+          <p class="mg-filter-note">电视剧使用整剧评分及首播年份。合集按成员筛选，评分和年份排序分别取匹配成员中的最高分和最新年份。</p>
         </div>
         <p v-if="rangeError" class="mg-read-error">{{ rangeError }}</p>
 
@@ -951,7 +1031,7 @@ onUnmounted(() => {
         <p>{{ catalogError ? '读取已停止，可点击上方重新读取。' : '先读取已有报告；全库扫描会在后台单独运行。' }}</p>
       </div>
       <div v-else-if="catalogFetched && !catalog?.report" class="mg-empty mg-first-load"><h3>建立你的第一份媒体报告</h3><p>首次扫描只读取库存，进度会自动更新。你可以留在这里浏览陆续生成的结果。</p><button class="mg-primary" :disabled="loading || scans.some(t=>['QUEUED','RUNNING'].includes(t.state))" @click="startScan('baseline')">开始首次扫描</button></div>
-      <p v-else-if="!displayItems.length" class="mg-empty">当前筛选没有结果。可以切换状态或清空筛选。<button class="mg-small" @click="clearFilters()">清空筛选</button></p>
+      <p v-else-if="!displayItems.length" class="mg-empty">{{ incompleteRatings ? '已读取的评分中暂无匹配项。' : '当前筛选没有结果。可以切换状态或清空筛选。' }}<button class="mg-small" @click="clearFilters()">清空筛选</button></p>
 
       <div v-else :class="viewMode==='grid' ? 'mg-grid' : 'mg-list'">
         <article v-for="(card,index) in renderedItems" :key="card.key" class="mg-card" :class="{'is-selected': isSelected(card)}">
@@ -959,9 +1039,10 @@ onUnmounted(() => {
             <input type="checkbox" :checked="isSelected(card)" :disabled="!mutationsReady" :aria-label="`选择 ${card.title}`" @click.stop="toggleSelect(card,index,$event)">
           </label>
           <div class="mg-card-body" role="button" tabindex="0" @click="openDetail(card)" @keydown.enter="openDetail(card)">
-            <div class="mg-poster" :class="{'mg-poster-empty': !posterUrl(card.poster)}">
-              <img v-if="posterUrl(card.poster)" :src="posterUrl(card.poster)" alt="" loading="lazy" @error="($event.target as HTMLImageElement).style.display='none'">
+            <div class="mg-poster">
               <span>{{ card.isMovieUnit ? '电影' : card.media_type === 'movie' ? '合集' : '剧集' }}</span>
+              <PosterImage :value="card.poster" :settings="posterConfig" />
+              <strong class="mg-poster-rating" :class="{ 'mg-unrated': ratingOf(card) == null }">{{ ratingLabel(card) }}</strong>
             </div>
             <div class="mg-card-content">
               <div class="mg-card-heading">
@@ -971,7 +1052,8 @@ onUnmounted(() => {
                 <span v-if="card.summary?.unverified" class="mg-badge mg-badge-amber">含待核实</span>
               </div>
               <p class="mg-meta">
-                <span v-if="card.year">{{ card.year }}</span>
+                <span v-if="card.collectionYear ?? card.year">{{ card.collectionYear ?? card.year }}</span>
+                <span v-if="card.totalMovies != null">共 {{ card.totalMovies }} 部，{{ card.movies.length }} 部符合条件</span>
                 <span>拥有 {{ card.summary?.owned || 0 }} / 应有 {{ card.summary?.expected || 0 }}</span>
                 <span v-if="card.summary?.missing">确定缺失 {{ card.summary.missing }}</span>
                 <span>{{ typeof card.summary?.completion==='number' ? `完整率 ${Math.round(card.summary.completion*100)}%` : '完整率待核实' }}</span>
@@ -1119,10 +1201,10 @@ onUnmounted(() => {
         <template v-if="detail.kind==='movie'">
           <p class="mg-muted">选择电影后可以直接订阅，或交给 MoviePilot 原生搜索/详情。</p>
           <div class="mg-detail-movies">
-            <article v-for="movie in detail.card.movies || []" :key="movie.key" class="mg-detail-movie">
+            <article v-for="movie in detailMovies" :key="movie.key" class="mg-detail-movie">
               <label class="mg-check"><input type="checkbox" :checked="detailMovieSelection.includes(movie.key)" @change="toggleDetailMovie(movie.key)"></label>
-              <img v-if="posterUrl(movie.poster)" :src="posterUrl(movie.poster)" alt="" loading="lazy">
-              <div class="mg-detail-movie-main"><b>{{ movie.title }}</b><span v-if="movie.year"> · {{ movie.year }}</span><p>{{ labels[movie.inventory_state] || movie.inventory_state }}<span v-if="movie.covered || (movie.subscription_ids || []).length"> · 已订阅</span></p></div>
+              <PosterImage :value="movie.poster" :settings="posterConfig" />
+              <div class="mg-detail-movie-main"><b>{{ movie.title }}</b><span v-if="movie.year"> · {{ movie.year }}</span><p>{{ ratingLabel(movie) }} · {{ labels[movie.inventory_state] || movie.inventory_state }}<span v-if="movie.covered || (movie.subscription_ids || []).length"> · 已订阅</span></p></div>
               <div class="mg-card-actions">
                 <button v-if="movie.inventory_state!=='owned' && movie.eligibility==='eligible' && !movie.ignored" :disabled="!mutationsReady || !!batchProgress" class="mg-small mg-primary" @click.stop="guard(async()=>{await quickSubscribeTargets([targetFromMovie(movie)],'fill_gap')})">一键订阅</button>
                 <button :disabled="!mutationsReady || isBusy(movie.key) || !!batchProgress" class="mg-small" @click.stop="openNativeSubscribe(singleMovieCard(movie))">MP 订阅</button>
@@ -1246,10 +1328,10 @@ onUnmounted(() => {
 .mg-check input { width: 16px; height: 16px; accent-color: var(--mg-accent); cursor: pointer; }
 .mg-card-body { display: flex; flex-direction: column; cursor: pointer; min-height: 100%; }
 .mg-poster { position: relative; background: var(--mg-raised); aspect-ratio: 2/3; max-height: 300px; overflow: hidden; }
-.mg-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.mg-poster span { position: absolute; right: 8px; bottom: 8px; color: #fff; background: #243e35c9; border-radius: 5px; padding: 2px 6px; font-size: 10px; }
-.mg-poster-empty { display: grid; place-items: center; color: var(--mg-muted); }
-.mg-poster-empty span { position: static; background: transparent; color: inherit; font-size: 13px; }
+.mg-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.mg-poster span { position: absolute; inset: 0; display: grid; place-items: center; color: var(--mg-muted); font-size: 13px; }
+.mg-poster-rating { position: absolute; bottom: 7px; right: 6px; background: #18251ff0; color: #ffdb82; font-size: 11px; border-radius: 5px; padding: 3px 5px; line-height: 1.4; }
+.mg-poster-rating.mg-unrated { color: #e0e5e3; }
 .mg-card-content { padding: 12px; display: flex; flex-direction: column; gap: 7px; flex: 1; }
 .mg-card-heading { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .mg-card-heading h3 { flex: 1 1 100%; margin: 0; font-size: 16px; line-height: 1.3; }

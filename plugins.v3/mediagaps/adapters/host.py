@@ -198,7 +198,7 @@ class MetadataReadAdapter:
         raw = self.chain.tmdb_info(tmdbid=int(media_id), mtype=MediaType.MOVIE if media_type == 'movie' else MediaType.TV, season=season)
         if not isinstance(raw, dict) or not raw.get('id'): raise DomainError('METADATA_PENDING')
         # Drop all unrelated upstream payloads immediately.
-        fields = ('id', 'title', 'name', 'release_date', 'first_air_date', 'poster_path', 'belongs_to_collection', 'seasons', 'episodes')
+        fields = ('id', 'title', 'name', 'release_date', 'first_air_date', 'poster_path', 'belongs_to_collection', 'seasons', 'episodes', 'vote_average', 'vote_count')
         return {k: raw[k] for k in fields if k in raw}
 
     def collection(self, collection_id):
@@ -210,8 +210,10 @@ class MetadataReadAdapter:
             media_id = getattr(row, 'media_id', None) or getattr(row, 'tmdb_id', None)
             if not media_id: raise DomainError('METADATA_PENDING')
             result.append({'id': str(media_id), 'title': getattr(row, 'title', '') or '',
+                           'vote_average': (getattr(row, 'tmdb_info', None) or {}).get('vote_average', getattr(row, 'vote_average', None)),
+                           'vote_count': (getattr(row, 'tmdb_info', None) or {}).get('vote_count', getattr(row, 'vote_count', None)),
                            'date': getattr(row, 'release_date', None), 'year': getattr(row, 'year', None),
-                           'poster': getattr(row, 'poster_path', None)})
+                           'poster': (getattr(row, 'tmdb_info', None) or {}).get('poster_path') or getattr(row, 'poster_path', None)})
         return result
 
 

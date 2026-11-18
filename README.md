@@ -2,7 +2,22 @@
 
 MoviePilot V3 的 Emby 库存与媒体缺口插件。面向单个超级用户、单台 Emby，跨库合并 STRM 与本地视频；任一有效版本即视为拥有，无需 Premiere 或 Webhook。
 
-**当前版本：0.4.1，个人使用预览版，`release=false`。** 本版增加组合筛选、双向排序和顶部可展开的高级筛选，并优化重启读报告、订阅状态加载、缓存写入与后台扫描恢复。已完成离线回归、实际 Vue 组件的模拟 DOM 验证和前端构建；本轮未安装到用户的 Windows 宿主，也未执行真实订阅。完整记录见 [0.4.1 进度](docs/PROGRESS-0.4.1.md)、[交接与升级](docs/HANDOVER-0.4.1.md)、[性能记录](docs/PERFORMANCE-0.4.1.md)。旧版现场记录保留为历史证据。
+**当前版本 0.4.4，支持 MoviePilot V3.2.5 至 V3.2.7。** 卡片显示 TMDB 评分，支持评分、人数、年份和片名筛选及组合排序。海报共用 MoviePilot 图片缓存。旧报告会优先补取当前卡片的元数据。
+
+## 从 MoviePilot 插件市场安装
+
+1. 使用管理员账号打开 MoviePilot，在插件市场的仓库设置中添加下面的仓库地址并保存。
+
+   ```text
+   https://github.com/Ayulog/MediaGaps
+   ```
+
+2. 刷新插件市场，搜索 **MediaGaps 媒体缺口**，点击安装并启用插件。
+3. 在 MoviePilot 中配置自己的 Emby，并确认 MoviePilot 可以读取 TMDB 元数据。进入 **媒体缺口** 页面，点击 **首次扫描**。只想查看缺口时，在插件设置中关闭“允许点击补缺 / 洗版后创建订阅”。
+
+仓库提供预构建前端。后续版本可在 MoviePilot 插件市场更新。
+
+0.4.1 增加组合筛选、双向排序和顶部可展开的高级筛选，并优化重启读报告、订阅状态加载、缓存写入与后台扫描恢复。已完成离线回归、实际 Vue 组件的模拟 DOM 验证和前端构建；本轮未安装到用户的 Windows 宿主，也未执行真实订阅。完整记录见 [0.4.1 进度](docs/PROGRESS-0.4.1.md)、[交接与升级](docs/HANDOVER-0.4.1.md)、[性能记录](docs/PERFORMANCE-0.4.1.md)。旧版现场记录保留为历史证据。
 
 ## 使用方式
 
@@ -43,14 +58,14 @@ MoviePilot V3 的 Emby 库存与媒体缺口插件。面向单个超级用户、
 
 ## 安装 / 升级
 
-交付物中的 `MediaGaps-0.4.1-plugin.zip` 包含 `mediagaps/` 和插件索引；`MediaGaps-0.4.1-repository.zip` 包含源码、测试、文档和预构建前端。安装时无需 Node 或 pnpm。
+交付物中的 `MediaGaps-0.4.4-plugin.zip` 包含 `mediagaps/` 和插件索引；`MediaGaps-0.4.4-repository.zip` 包含源码、测试、文档和预构建前端。安装时无需 Node 或 pnpm。
 
 1. 重载前停止插件，保留插件专有数据库与配置备份。
 2. 解压插件包，将 `mediagaps/` 覆盖到 MoviePilot 的 `app/plugins/mediagaps`。上一版交接中的路径为 `C:/Apps/MoviePilot-V3/server/MoviePilot-V3/app/plugins/mediagaps`，实际以当前安装位置为准。
 3. 重载插件，刷新 MediaGaps 页面。若浏览器仍显示 0.4.0，按 `Ctrl+Shift+R` 重新读取前端。
 4. 有旧报告时直接浏览，不需要重新建立基线。只有尚无报告时使用“首次扫描”。
 
-适配目标为 MoviePilot `>=3.2.5,<3.2.7`，本次核对了官方 v3.2.6 订阅合同。真实 Windows 浏览器首屏时间与实际订阅结果不包含在本轮离线验证中。
+插件市场声明的宿主范围为 `>=3.2.5,<3.2.8`。0.4.4 已在 Windows MoviePilot 3.2.7 加载，核对了目录读取和海报磁盘缓存。v3.2.6 订阅接口的核对记录见交接文档。
 
 ## 仓库结构
 
@@ -85,6 +100,6 @@ python scripts/package.py
 
 基准可以使用 `--plugin-root` 指向旧版后端，并用 `--emit-fixture` 输出虚构目录给前端 `test:dom --fixture` 验证。模拟 DOM 检查实际 Vue 模板与操作，不是浏览器像素渲染或 Windows 现场测试。
 
-当前未关联远端、未推送 GitHub，也未发布。仓库索引与检查工作流已准备；上传后可将实际仓库地址加入 MoviePilot 插件仓。历史 hashed 前端分块保留，避免已缓存的入口请求旧分块时 404；实际加载依赖由当前 `remoteEntry.js` 决定。
+MoviePilot 从 `main` 分支读取 `package.v3.json`，按索引安装 `plugins.v3/mediagaps/`。索引中的 `release=false` 表示按仓库文件分发。历史前端资源保留以兼容缓存的页面入口。
 
 参考：[自动订阅助手](https://github.com/Aqr-K/MoviePilot-Plugins/blob/main/plugins.v3/automaticsubscriptionassistant/README.md)、[MoviePilot V3 开发指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)。

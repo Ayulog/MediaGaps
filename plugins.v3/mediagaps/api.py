@@ -3,6 +3,8 @@ from typing import Any, Literal
 import time
 import json
 import uuid
+import re
+from threading import Lock
 from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from app.api.dependencies.auth import get_current_active_superuser
@@ -170,6 +172,7 @@ class API:
         self.plugin = plugin
         self._runtime_token = getattr(plugin, '_runtime_token', None)
         self._persisted_catalog_checked = False
+        self._presentation_lock = Lock()
 
     def _is_current(self):
         return self._runtime_token is getattr(self.plugin, '_runtime_token', None)
@@ -186,6 +189,8 @@ class API:
             ('GET','settings',self.settings), ('PUT','settings',self.settings_update),
             ('POST','settings',self.settings_update), ('GET','libraries',self.libraries),
             ('GET','reports/summary',self.report_summary), ('GET','reports/catalog',self.report_catalog),
+            ('GET','reports/presentation',self.presentation_index),
+            ('GET','reports/presentation/{key}',self.presentation_group),
             ('GET','reports/groups',self.groups),
             ('GET','reports/validation',self.report_validation),
             ('GET','reports/groups/{key}',self.group), ('GET','units/{key}/evidence',self.evidence),
@@ -299,7 +304,38 @@ class API:
     @guarded
     def report_catalog(self, user=Depends(get_current_active_superuser)):
         actor(user)
-        return response(self._catalog_result())
+        return response(dict(self._catalog_result(), presentation_version=1))
+
+    @guarded
+    def presentation_index(self, user=Depends(get_current_active_superuser)):
+        actor(user)
+        return response(self.plugin.scanner.cache.presentation_index())
+
+    @guarded
+    def presentation_group(self, key: str, user=Depends(get_current_active_superuser)):
+        actor(user)
+        if not re.fullmatch(r'(?:movie|collection):[1-9][0-9]{0,11}|tv:[1-9][0-9]{0,11}:[0-9]{1,5}', key):
+            raise DomainError('NOT_FOUND')
+        active = self.store.get('state', 'active') or {}
+        if not active.get('generation') or not self.store.get('groups:' + active['generation'], key):
+            raise DomainError('NOT_FOUND')
+        kind, media_id = key.split(':')[:2]
+        cache_key = key if kind == 'collection' else f'title:themoviedb:{kind}:{media_id}'
+        scanner = self.plugin.scanner
+        cache = scanner.cache
+        with self._presentation_lock:
+            record = cache.get_record(cache_key) or {}
+            if cache.current_projection(cache_key, record) and record.get('expires_at', 0) > cache.clock():
+                data = record['value']
+            else:
+                adapter = scanner.metadata_factory()
+                data = adapter.collection(media_id) if kind == 'collection' else adapter.title(kind, media_id)
+                if kind != 'collection' and (str(data.get('id')) != media_id or
+                        (kind == 'tv' and not isinstance(data.get('seasons'), list))):
+                    raise DomainError('METADATA_PENDING')
+                if self._is_current():
+                    cache.put(cache_key, data, 7 * 86400)
+        return response(cache.presentation(cache_key, data))
 
     def warm_catalog(self):
         """Internal scheduler hook; no external reads on the catalog path."""
@@ -316,7 +352,7 @@ class API:
         ttl = self.plugin.config.get('mp_overlay_ttl_seconds', 60)
         if coverage:
             coverage._load(ttl)  # Production coverage is explicitly cache-only.
-        key = ('catalog-v2', self.plugin.context.get('scope_id'), active.get('generation'),
+        key = ('catalog-v4', self.plugin.context.get('scope_id'), active.get('generation'),
                self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         cached = getattr(self.plugin, '_catalog_cache', None)
         source = 'memory'
@@ -441,7 +477,9 @@ class API:
                 'media_type': media_type,
                 'media_id': group_media_id,
                 'title': group.get('title') or group['key'],
-                'year': group_year,
+                'year': first_row.get('series_year', group_year) if is_tv else group_year,
+                'vote_average': first_row.get('vote_average') if is_tv else None,
+                'vote_count': first_row.get('vote_count') if is_tv else None,
                 'poster': group.get('poster'),
                 'season': season,
                 'historical': bool(group.get('historical')),
@@ -476,7 +514,8 @@ class API:
                         'media_id': str(r.get('media_id') or ''),
                         'title': r.get('title') or '',
                         'year': r.get('year') if r.get('year') is not None else _extract_year(r),
-                        'poster': r.get('poster'),
+                        'vote_average': r.get('vote_average'), 'vote_count': r.get('vote_count'),
+                        'poster': r.get('poster') or (group.get('poster') if group['key'].startswith('movie:') else None),
                         'inventory_state': r.get('inventory_state'),
                         'eligibility': r.get('eligibility'),
                         'ignored': bool(r.get('ignored')),

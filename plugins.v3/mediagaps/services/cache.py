@@ -50,6 +50,30 @@ class MetadataCache:
             usage = {'bytes': sum(self._size(row) for row in rows), 'count': len(rows)}
         return usage
 
+    @staticmethod
+    def current_projection(key, record):
+        # Older title and collection records omitted TMDB votes, even when their TTL is valid.
+        return not key.startswith(('title:', 'collection:')) or record.get('rating_fields') == 1
+
+    @staticmethod
+    def presentation(key, data):
+        """Only export artwork and TMDB votes, keyed by the individual title identity."""
+        collection = key.startswith('collection:')
+        kind = 'movie' if collection else key.split(':')[2]
+        rows = data if collection else [data]
+        return {f"{kind}:{row['id']}": {
+                    'poster': row.get('poster') or row.get('poster_path'),
+                    'vote_average': row.get('vote_average'), 'vote_count': row.get('vote_count')}
+                for row in rows if isinstance(row, dict) and row.get('id')}
+
+    def presentation_index(self):
+        now = self.clock()
+        result = {}
+        for key, record in self.store.records_with_prefixes(self.NS, ('collection:', 'title:themoviedb:')):
+            if self.current_projection(key, record) and record.get('expires_at', 0) > now:
+                result.update(self.presentation(key, record['value']))
+        return result
+
     def put(self, key, value, ttl_seconds):
         if ttl_seconds <= 0:
             return
@@ -60,6 +84,8 @@ class MetadataCache:
                       'stored_at': utcnow(),
                       'first_stored_at': (previous or {}).get('first_stored_at')
                           or (previous or {}).get('stored_at') or utcnow()}
+            if key.startswith(('title:', 'collection:')):
+                record['rating_fields'] = 1
             tx.put(self.NS, key, record)
             usage['bytes'] = max(0, usage['bytes'] - (self._size(previous) if previous else 0)) + self._size(record)
             usage['count'] += int(previous is None)

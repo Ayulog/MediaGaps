@@ -56,6 +56,24 @@ class RecheckTests(unittest.TestCase):
         self.assertEqual(missing['absence_evidence']['method'],'two-pass-global-items-v2')
         self.assertEqual(self.store.list('actions'),[])
 
+    def test_refresh_backfills_votes_from_unexpired_legacy_collection_cache(self):
+        key = 'collection:1'
+        record = self.scanner.cache.get_record(key)
+        record.pop('rating_fields')
+        with self.store.transaction() as tx:
+            tx.put(self.scanner.cache.NS, key, record)
+        self.metadata.collection.return_value = [
+            {'id':'101', 'title':'rated', 'date':'2020-01-01', 'vote_average':8.6, 'vote_count':123}]
+        task = self.finish(self.scanner.start('target_refresh'))
+        self.assertEqual(task['state'], 'SUCCEEDED')
+        self.metadata.collection.assert_called_once()
+        row = self.store.get('groups:'+task['generation'], key)['rows'][0]
+        self.assertEqual((row['vote_average'], row['vote_count']), (8.6,123))
+        second = self.finish(self.scanner.start('target_refresh'))
+        rebuilt = self.store.get('groups:'+second['generation'],key)['rows'][0]
+        self.assertEqual(rebuilt['vote_average'],8.6)
+        self.metadata.collection.assert_called_once()
+
     def test_full_recheck_queues_new_title_metadata(self):
         def page(server,lib,offset,count,scoped=False):
             return {'Items':[item('1',library_ids=[lib]),item('3',tmdb='103',library_ids=[lib])],

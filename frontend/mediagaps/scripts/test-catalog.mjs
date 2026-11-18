@@ -4,6 +4,43 @@ import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog
   chunkTargets, singleMovieCard, subscriptionState } from '../src/catalog.ts'
 import { client, PluginApiError } from '../src/api.ts'
 import { createRefreshCoordinator } from '../src/refresh-coordinator.ts'
+import { mpPosterUrl, posterSettings, posterUrl, readHostPresentation, withPresentation } from '../src/presentation.ts'
+
+test('running MoviePilot can hydrate posters and votes before the plugin backend reloads', async () => {
+  const row = { media_id:'14620', poster_path:'/a.jpg', vote_average:5, vote_count:1052 }
+  for (const value of [[row], {success:true, data:[row]}, {data:{success:true, data:[row]}}]) {
+    const api = { get: async path => {
+      assert.equal(path, 'tmdb/collection/52749?page=1&count=100')
+      return value
+    } }
+    assert.deepEqual(await readHostPresentation(api, 'collection:52749'), {
+      'movie:14620':{poster:'/a.jpg', vote_average:5, vote_count:1052} })
+  }
+})
+
+test('MoviePilot absolute and TMDB relative posters use the same thumbnail without accepting other origins', () => {
+  const expected = 'https://image.tmdb.org/t/p/w500/sample.jpg'
+  for (const path of ['/sample.jpg', '/t/p/w500/sample.jpg', 'https://image.tmdb.org/t/p/original/sample.jpg'])
+    assert.equal(posterUrl(path), expected)
+  for (const path of [null, '//other.test/x.jpg', 'https://other.test/t/p/original/x.jpg', '/../x.jpg'])
+    assert.equal(posterUrl(path), undefined)
+  const entries = {'movie:102': {poster:'/sample.jpg', vote_average:6.25, vote_count:12}}
+  const original = [collection()]
+  const [group] = withPresentation(original, entries)
+  assert.equal(group.movies[0].vote_average, undefined)
+  assert.equal(group.movies[1].vote_average, 6.25)
+  assert.equal(original[0].movies[1].poster, undefined)
+})
+
+test('uses MP cache for either setting and retains the exact sized URL in the cache key', () => {
+  const settings = posterSettings({ data: { GLOBAL_IMAGE_CACHE: true, TMDB_IMAGE_DOMAIN: 'img.example.org' } })
+  assert.equal(posterUrl('/a.jpg', settings.domain), 'https://img.example.org/t/p/w500/a.jpg')
+  const source = posterUrl('https://img.example.org/t/p/w185/a.jpg', settings.domain)
+  assert.equal(source, 'https://img.example.org/t/p/w185/a.jpg')
+  assert.equal(mpPosterUrl(source, settings), '/api/v1/system/cache/image?url=' + encodeURIComponent(source))
+  assert.equal(mpPosterUrl(source, posterSettings()), '/api/v1/system/img/1?imgurl=' + encodeURIComponent(source) + '&cache=true')
+  assert.equal(posterSettings({ TMDB_IMAGE_DOMAIN:'other.test/path' }).domain, 'image.tmdb.org')
+})
 
 const prefs = extra => normalizePreferences({ ...DEFAULT_PREFERENCES, statusFilter: 'all', ...extra })
 const season = (id, n, overrides = {}) => ({
@@ -120,6 +157,33 @@ test('title sorting is natural and reversible', () => {
   const rows = prepareCatalog([season(10, 1), season(2, 1)])
   assert.deepEqual(queryCatalog(rows, prefs({ sortBy: 'title', sortDirection: 'asc' })).items.map(x => x.media_id), ['2', '10'])
   assert.deepEqual(queryCatalog(rows, prefs({ sortBy: 'title', sortDirection: 'desc' })).items.map(x => x.media_id), ['10', '2'])
+})
+
+test('ratings, votes, year and member search restrict the same collection actions', () => {
+  const base = prepareCatalog([collection([
+    film(1,'missing',{title:'系列 1',year:2024,vote_average:8.2,vote_count:501}),
+    film(2,'owned',{title:'系列 2',year:2023,vote_average:9,vote_count:100}),
+    film(3,'missing',{title:'系列 3',year:2020,vote_average:9,vote_count:800}),
+    film(4,'missing',{title:'系列 4',year:2024,vote_average:9,vote_count:10}),
+  ])])
+  const result = queryCatalog(base,prefs({searchQuery:'系列',ratingMin:8,votesMin:100,yearMin:2022}))
+  const card = result.items[0]
+  assert.equal(card.totalMovies,4)
+  assert.equal(card.summary.expected,2)
+  assert.equal(card.summary.missing,1)
+  assert.deepEqual(collectTargets([card]).map(x=>x.media_id),['1'])
+  assert.deepEqual(collectTargets([card],true).map(x=>x.media_id),['2'])
+  assert.equal(queryCatalog(base,prefs({searchQuery:'系列 3',yearMin:2022})).items.length,0)
+})
+
+test('rating ties use the requested secondary field and unknowns stay last both ways', () => {
+  const base = prepareCatalog([season(1,1,{vote_average:8,vote_count:5,year:2022}),
+    season(2,1,{vote_average:8,vote_count:7,year:2025}),season(3,1,{vote_average:0,vote_count:0})])
+  for (const order of ['asc','desc']) {
+    const result=queryCatalog(base,prefs({sortBy:'rating',sortDirection:order,secondarySort:'year',secondaryDirection:'desc'}))
+    assert.deepEqual(result.items.map(x=>x.media_id),['2','1','3'])
+  }
+  assert.deepEqual(queryCatalog(base,prefs({unratedOnly:true})).items.map(x=>x.media_id),['3'])
 })
 
 test('201 targets split into valid batches without duplicates or omissions', () => {

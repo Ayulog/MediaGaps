@@ -213,7 +213,8 @@ class ScanService:
 
         def fresh(cache_key):
             record = records.get(cache_key) or {}
-            return record.get('value') is not None and record.get('expires_at', 0) > now
+            return (record.get('value') is not None and record.get('expires_at', 0) > now
+                    and self.cache.current_projection(cache_key, record))
 
         def add(work):
             key = self._work_key(work)
@@ -541,7 +542,7 @@ class ScanService:
                 expected = []
                 for row in group['rows']:
                     unit = Unit(TitleKey(row['media_source'], row['media_type'], row['media_id']), row['season'], row['episode'])
-                    info = {k: row[k] for k in ('title','date','year','episode_title','id','poster') if k in row}
+                    info = {k: row[k] for k in ('title','date','year','episode_title','id','poster','vote_average','vote_count','series_year') if k in row}
                     expected.append((unit, info))
                 title_keys = {unit.title.key for unit, _ in expected}
                 historical = not any(key in current_titles for key in title_keys)
@@ -691,7 +692,7 @@ class ScanService:
                 validate(previous)
             except (DomainError, TypeError, ValueError):
                 previous_valid = False
-        if (previous_valid and not work.get('force_refresh')
+        if (previous_valid and self.cache.current_projection(cache_key, record) and not work.get('force_refresh')
                 and record.get('expires_at', 0) > self.cache.clock()):
             return previous
         try:
@@ -728,7 +729,9 @@ class ScanService:
                             'historical': work.get('historical', False)})
                 else:
                     self._group(task, 'movie:'+media_id, data.get('title', ''), data.get('poster_path'),
-                                [(Unit(TitleKey(source, 'movie', media_id)), {'title': data.get('title', ''), 'date': data.get('release_date')})], work)
+                                [(Unit(TitleKey(source, 'movie', media_id)), {'title': data.get('title', ''), 'date': data.get('release_date'),
+                                 'poster': data.get('poster_path'), 'vote_average': data.get('vote_average'),
+                                 'vote_count': data.get('vote_count')})], work)
             else:
                 if 'seasons' not in data: raise DomainError('METADATA_PENDING')
                 for season in data['seasons']:
@@ -769,9 +772,12 @@ class ScanService:
                 self._pending_season(task, work)
                 return
             expected = []
+            series = (self.cache.get_record(f"title:themoviedb:tv:{work['id']}") or {}).get('value') or {}
+            series_info = {'series_year': str(series.get('first_air_date') or '')[:4] or None,
+                           'vote_average': series.get('vote_average'), 'vote_count': series.get('vote_count')}
             for episode in data['episodes']:
                 unit = Unit(TitleKey('themoviedb', 'tv', work['id']), work['season'], episode.get('episode_number'))
-                expected.append((unit, {'title': work['title'], 'episode_title': episode.get('name'), 'date': episode.get('air_date')}))
+                expected.append((unit, {'title': work['title'], **series_info, 'episode_title': episode.get('name'), 'date': episode.get('air_date')}))
             self._group(task, group_key, work['title'], work['poster'], expected, work)
 
     def _ttl(self, work, data):

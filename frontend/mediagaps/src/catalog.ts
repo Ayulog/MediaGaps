@@ -1,6 +1,11 @@
 export type CatalogItem = Record<string, any>
 
 export interface CatalogPreferences {
+  ratingMin: number | null
+  votesMin: number | null
+  unratedOnly: boolean
+  secondarySort: string
+  secondaryDirection: 'asc' | 'desc'
   searchQuery: string
   statusFilter: string
   typeFilter: string
@@ -19,6 +24,7 @@ export interface CatalogPreferences {
 }
 
 export const DEFAULT_PREFERENCES: CatalogPreferences = {
+  ratingMin: null, votesMin: null, unratedOnly: false, secondarySort: '', secondaryDirection: 'desc',
   searchQuery: '', statusFilter: 'actionable', typeFilter: 'all', gapFilter: 'all',
   subscriptionFilter: 'all', seasonGapFilter: 'all', yearMin: null, yearMax: null,
   completionMin: null, completionMax: null, missingMin: null, groupTvSeasons: true,
@@ -37,6 +43,10 @@ export function numberOrNull(value: unknown, min = 0, max = Number.MAX_SAFE_INTE
 export function normalizePreferences(value: unknown): CatalogPreferences {
   const v = value && typeof value === 'object' ? value as Record<string, unknown> : {}
   return {
+    ratingMin: numberOrNull(v.ratingMin, 0, 10), votesMin: numberOrNull(v.votesMin, 0),
+    unratedOnly: v.unratedOnly === true,
+    secondarySort: enumValue(v.secondarySort, ['rating', 'year', 'title'], ''),
+    secondaryDirection: v.secondaryDirection === 'asc' ? 'asc' : 'desc',
     searchQuery: typeof v.searchQuery === 'string' ? v.searchQuery.slice(0, 200) : '',
     statusFilter: enumValue(v.statusFilter, ['actionable', 'all_gaps', 'covered', 'unverified', 'owned', 'all'], 'actionable'),
     typeFilter: enumValue(v.typeFilter, ['all', 'movie', 'collection', 'tv'], 'all'),
@@ -47,7 +57,7 @@ export function normalizePreferences(value: unknown): CatalogPreferences {
     completionMin: numberOrNull(v.completionMin, 0, 100), completionMax: numberOrNull(v.completionMax, 0, 100),
     missingMin: numberOrNull(v.missingMin, 0, 1000000),
     groupTvSeasons: typeof v.groupTvSeasons === 'boolean' ? v.groupTvSeasons : true,
-    sortBy: enumValue(v.sortBy, ['missing', 'gaps', 'unverified', 'completion', 'year', 'title'], 'missing'),
+    sortBy: enumValue(v.sortBy, ['missing', 'gaps', 'unverified', 'completion', 'rating', 'year', 'title'], 'missing'),
     sortDirection: enumValue(v.sortDirection, ['asc', 'desc'], 'desc') as 'asc' | 'desc',
     viewMode: enumValue(v.viewMode, ['grid', 'list'], 'grid') as 'grid' | 'list',
   }
@@ -186,6 +196,7 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
   }
   return base.map(item => ({
     ...item,
+    ...(item.media_type === 'movie' && !item.isMovieUnit ? collectionOrdering(item.movies || []) : {}),
     _search: [item.title, item.media_id, item.year, item.collection_title,
       ...(item.movies || []).flatMap((m: CatalogItem) => [m.title, m.media_id, m.year]),
       ...(item.seasons || []).flatMap((s: CatalogItem) => [s.title, s.season, s.year]),
@@ -204,13 +215,83 @@ export function matchesStatus(item: CatalogItem, status: string) {
   }
 }
 
-const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+function collectionOrdering(movies: CatalogItem[]) {
+  let highest: number | null = null, newest: number | null = null
+  for (const movie of movies) {
+    const rating = ratingOf(movie), year = numberOrNull(movie.year, 1800, 2200)
+    if (rating !== null && (highest === null || rating > highest)) highest = rating
+    if (year !== null && (newest === null || year > newest)) newest = year
+  }
+  return { collectionRating: highest, collectionYear: newest }
+}
+
+const collator = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' })
+export function ratingOf(item: CatalogItem): number | null {
+  if ('collectionRating' in item) return item.collectionRating
+  const value = numberOrNull(item.vote_average, 0, 10)
+  const votes = numberOrNull(item.vote_count)
+  return votes === 0 || (value === 0 && votes === null) ? null : value
+}
+
+function matchesMetadata(item: CatalogItem, p: CatalogPreferences) {
+  const rating = ratingOf(item), votes = numberOrNull(item.vote_count)
+  const year = numberOrNull(item.year, 1800, 2200)
+  return (p.unratedOnly ? rating === null : p.ratingMin === null || (rating !== null && rating >= p.ratingMin))
+    && (p.votesMin === null || (votes !== null && votes >= p.votesMin))
+    && (p.yearMin === null || (year !== null && year >= p.yearMin))
+    && (p.yearMax === null || (year !== null && year <= p.yearMax))
+}
+
+function matchingCollection(card: CatalogItem, p: CatalogPreferences, q: string): CatalogItem | null {
+  const groupMatch = [card.title, card.key].some(value => String(value || '').toLocaleLowerCase().includes(q))
+  const movies: CatalogItem[] = card.movies.filter((m: CatalogItem) => {
+    if (m.ignored || !matchesMetadata(m, p)) return false
+    if (!groupMatch && ![m.title, m.media_id, m.year].some(v => String(v ?? '').toLocaleLowerCase().includes(q))) return false
+    const state = m.eligibility === 'eligible' ? m.inventory_state : null
+    const hasSubscription = m.covered || m.subscription_ids?.length > 0
+    if (p.gapFilter === 'confirmed' && state !== 'missing') return false
+    if (p.gapFilter === 'unverified' && state !== 'unverified') return false
+    if (p.gapFilter === 'verified' && state === 'unverified') return false
+    if (p.subscriptionFilter === 'none' && hasSubscription) return false
+    if (p.subscriptionFilter === 'full' && !hasSubscription) return false
+    return true
+  })
+  if (!movies.length) return null
+  const ids = new Set(movies.map(m => String(m.media_id)))
+  const targets = (card.actionable_targets || []).filter((t: CatalogItem) => ids.has(String(t.media_id)))
+  const totals: CatalogItem = {expected:0, owned:0, missing:0, unverified:0, future:0, unknown_date:0, covered:0}
+  for (const movie of movies) {
+    if (movie.eligibility === 'eligible') {
+      totals.expected++
+      totals[movie.inventory_state]++
+      if (movie.covered && movie.inventory_state === 'missing') totals.covered++
+    } else if (movie.eligibility === 'future' || movie.eligibility === 'unknown_date') {
+      totals[movie.eligibility]++
+    }
+  }
+  totals.completion = totals.expected && !totals.unverified && card.summary?.completion != null ? totals.owned / totals.expected : null
+  totals.actionable = targets.length
+  const gaps = movies.filter(m => m.eligibility === 'eligible' && ['missing','unverified'].includes(m.inventory_state))
+  return {...card, ...collectionOrdering(movies), movies, summary: totals, totalMovies: card.movies.length, actionable_targets: targets,
+    subscription_ids: [...new Set(movies.flatMap(m => m.subscription_ids || []))],
+    covered: gaps.length > 0 && gaps.every(m => m.covered)}
+}
+
 export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
   const p = normalizePreferences(input)
   const q = p.searchQuery.trim().toLocaleLowerCase()
   const counts: Record<string, number> = { actionable: 0, all_gaps: 0, covered: 0, unverified: 0, owned: 0, all: 0 }
   const result: CatalogItem[] = []
-  for (const item of items) {
+  const memberFilter = Boolean(q || p.unratedOnly || [p.ratingMin,p.votesMin,p.yearMin,p.yearMax].some(v => v !== null))
+  for (const original of items) {
+    let item = original
+    if (item.media_type === 'movie' && !item.isMovieUnit && item.movies?.length) {
+      if (memberFilter) {
+        const matched = matchingCollection(item, p, q)
+        if (!matched) continue
+        item = matched
+      }
+    } else if (!matchesMetadata(item, p)) continue
     const s = item.summary || {}
     if (q && !String(item._search || '').includes(q)) continue
     if (p.gapFilter === 'confirmed' && !(s.missing > 0)) continue
@@ -222,9 +303,6 @@ export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
       const predicate = p.seasonGapFilter === 'whole' ? isWholeSeasonMissing : isPartialSeasonMissing
       if (!seasons.some(predicate)) continue
     }
-    const year = numberOrNull(item.year, 1800, 2200)
-    if (p.yearMin !== null && (year === null || year < p.yearMin)) continue
-    if (p.yearMax !== null && (year === null || year > p.yearMax)) continue
     const completion = typeof s.completion === 'number' ? s.completion * 100 : null
     if (p.completionMin !== null && (completion === null || completion < p.completionMin)) continue
     if (p.completionMax !== null && (completion === null || completion > p.completionMax)) continue
@@ -232,21 +310,25 @@ export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
     for (const status of Object.keys(counts)) if (matchesStatus(item, status)) counts[status] += 1
     if (matchesStatus(item, p.statusFilter)) result.push(item)
   }
-  const direction = p.sortDirection === 'asc' ? 1 : -1
-  const sortValue = (item: CatalogItem): number | null => {
-    if (p.sortBy === 'year') return numberOrNull(item.year, 1800, 2200)
-    if (p.sortBy === 'completion') return typeof item.summary?.completion === 'number' ? item.summary.completion : null
-    if (p.sortBy === 'gaps') return gapCount(item)
-    return Number(item.summary?.[p.sortBy] || 0)
+  const sortValue = (item: CatalogItem, field: string): number | null => {
+    if (field === 'rating') return ratingOf(item)
+    if (field === 'year') return numberOrNull('collectionYear' in item ? item.collectionYear : item.year, 1800, 2200)
+    if (field === 'completion') return typeof item.summary?.completion === 'number' ? item.summary.completion : null
+    if (field === 'gaps') return gapCount(item)
+    return Number(item.summary?.[field] || 0)
   }
-  result.sort((a, b) => {
+  const compare = (a: CatalogItem, b: CatalogItem, field: string, order: string) => {
+    const direction = order === 'asc' ? 1 : -1
     const title = collator.compare(String(a.title || ''), String(b.title || ''))
-    if (p.sortBy === 'title') return direction * title || collator.compare(a.key, b.key)
-    const av = sortValue(a), bv = sortValue(b)
+    if (field === 'title') return direction * title
+    const av = sortValue(a, field), bv = sortValue(b, field)
     if (av === null && bv !== null) return 1
     if (av !== null && bv === null) return -1
-    return (av !== null && bv !== null ? direction * (av - bv) : 0) || title || collator.compare(a.key, b.key)
-  })
+    return (av !== null && bv !== null ? direction * (av - bv) : 0)
+  }
+  result.sort((a,b) => compare(a,b,p.sortBy,p.sortDirection)
+    || (p.secondarySort ? compare(a,b,p.secondarySort,p.secondaryDirection) : 0)
+    || collator.compare(a.title || '', b.title || '') || collator.compare(a.key,b.key))
   return { items: result, counts }
 }
 
