@@ -19,7 +19,7 @@ def _generation(namespace):
     return None
 
 
-def cleanup_generations(store, keep=2):
+def cleanup_generations(store, keep=5, vacuum=True):
     if type(keep) is not int or not 2 <= keep <= 10:
         raise DomainError('INVALID_RANGE')
     with store.transaction() as tx:
@@ -89,6 +89,9 @@ def cleanup_generations(store, keep=2):
             'deleted_records': deleted_records,
             'kept_namespaces': sorted(kept_namespaces),
         }
+    if not vacuum:
+        result['vacuumed'] = False
+        return result
     try:
         result['vacuumed'] = store.vacuum()
     except Exception:

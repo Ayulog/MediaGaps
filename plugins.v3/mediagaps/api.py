@@ -1,6 +1,7 @@
 from functools import wraps
 from typing import Any, Literal
 import time
+import json
 import uuid
 from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,8 +14,10 @@ except Exception:  # unit-test/offline imports
 from .config import validate_config
 from .domain.models import DomainError, TitleKey
 from .domain.gaps import summary, is_ignored, ignored_diagnostics
-from .services.coverage import active as is_active_sub, _int as cov_int, _episode_covered
+from .services.coverage import (active as is_active_sub, _int as cov_int, _episode_covered,
+    normal_source, subscription_key, subscription_index)
 from .services.ledger import digest, utcnow
+from .services.quick_actions import QuickActionLog
 from .services.retention import cleanup_generations, cleanup_idempotency
 from .services.suspects import build_suspects
 from .services.validation import validate_report
@@ -115,6 +118,7 @@ class QuickSubscribeInput(BaseModel):
     model_config = ConfigDict(extra='ignore')
     targets: list[QuickSubscribeTarget] = Field(min_length=1, max_length=200)
     intent: Literal['fill_gap', 'upgrade'] = 'fill_gap'
+    force: bool = False
 
 class TodoInput(Input):
     targets: list[Target] = Field(min_length=1, max_length=100)
@@ -129,7 +133,7 @@ class SettingsInput(Input):
     expected_revision: str | None = Field(default=None, max_length=64)
 
 class CleanupInput(Input):
-    keep_generations: int = Field(default=2, ge=2, le=10)
+    keep_generations: int = Field(default=5, ge=2, le=10)
 
 def actor(user):
     if not user.is_superuser or not user.name: raise HTTPException(403, '仅限已登录的超级用户')
@@ -157,12 +161,19 @@ def _sub_is_active(sub):
         return False
     state = str(sub.get('state') or '').strip().lower()
     if not state:
-        return True
+        return False
     return is_active_sub(sub) or state in ('n', 'r')
 
 
 class API:
-    def __init__(self, plugin): self.plugin = plugin
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self._runtime_token = getattr(plugin, '_runtime_token', None)
+        self._persisted_catalog_checked = False
+
+    def _is_current(self):
+        return self._runtime_token is getattr(self.plugin, '_runtime_token', None)
+
 
     @property
     def store(self):
@@ -186,6 +197,7 @@ class API:
             ('POST','actions',self.confirm), ('GET','actions',self.actions), ('GET','actions/{record_id}',self.action_get),
             ('POST','actions/{record_id}/controls',self.action_control),
             ('POST','quick-subscribe',self.quick_subscribe),
+            ('GET','quick-actions',self.quick_actions), ('GET','quick-actions/{record_id}',self.quick_action),
             ('GET','ignore-rules',self.rules), ('POST','ignore-rules',self.rule_add),
             ('POST','ignore-rules/batch',self.rule_add_batch), ('DELETE','ignore-rules/{record_id}',self.rule_delete),
             ('GET','todos',self.todos), ('POST','todos',self.todo_add),
@@ -287,22 +299,60 @@ class API:
     @guarded
     def report_catalog(self, user=Depends(get_current_active_superuser)):
         actor(user)
+        return response(self._catalog_result())
+
+    def warm_catalog(self):
+        """Internal scheduler hook; no external reads on the catalog path."""
+        if self._is_current():
+            return self._catalog_result()
+        return None
+
+    def _catalog_result(self):
+        started = time.perf_counter()
         active = self.store.get('state', 'active')
         if not active:
-            return response({'generation': None, 'report': None, 'summary': {}, 'items': [], 'coverage': None})
+            return {'generation': None, 'report': None, 'summary': {}, 'items': [], 'coverage': None}
         coverage = getattr(self.plugin, 'coverage', None)
         ttl = self.plugin.config.get('mp_overlay_ttl_seconds', 60)
-        if coverage and hasattr(coverage, '_load'):
-            coverage._load(ttl)
-        key = (
-            active.get('generation') if active else None,
-            self.plugin.context.get('ignore_revision'),
-            getattr(coverage, '_at', None),
-            getattr(self.plugin, '_quick_sub_rev', 0),
-        )
+        if coverage:
+            coverage._load(ttl)  # Production coverage is explicitly cache-only.
+        key = ('catalog-v2', self.plugin.context.get('scope_id'), active.get('generation'),
+               self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         cached = getattr(self.plugin, '_catalog_cache', None)
+        source = 'memory'
+        if not cached and not self._persisted_catalog_checked:
+            self._persisted_catalog_checked = True
+            persisted = self.store.get('state', 'catalog_snapshot', {}) or {}
+            if persisted.get('key') == list(key) and persisted.get('schema') == 2:
+                cached = (key, persisted['result'])
+                self.plugin._catalog_cache = cached
+                source = 'persisted'
         if cached and cached[0] == key:
-            return response(cached[1])
+            result = dict(cached[1])
+            result['coverage'] = coverage.info(ttl) if coverage else result.get('coverage')
+            result['cache'] = dict(result.get('cache') or {}, source=source, stale=False)
+            logger.info(f'[MediaGaps] catalog source={source} items={len(result.get("items") or [])} elapsed_ms={int((time.perf_counter()-started)*1000)}')
+            return result
+        build_started = time.perf_counter()
+        result = self._build_catalog()
+        build_ms = int((time.perf_counter() - build_started) * 1000)
+        serialize_started = time.perf_counter()
+        payload_bytes = len(json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        serialize_ms = int((time.perf_counter() - serialize_started) * 1000)
+        result['cache'] = {'source': 'rebuilt', 'built_at': utcnow(), 'build_ms': build_ms,
+                           'payload_bytes': payload_bytes, 'stale': False}
+        # A report publish/reload during the build must not publish an old key.
+        latest = self.store.get('state', 'active') or {}
+        if self._is_current() and latest.get('generation') == result.get('generation') == key[2]:
+            self.plugin._catalog_cache = (key, result)
+            with self.store.transaction() as tx:
+                if self._is_current():
+                    tx.put('state', 'catalog_snapshot', {'schema': 2, 'key': list(key), 'result': result})
+        logger.info(f'[MediaGaps] catalog source=rebuilt items={len(result.get("items") or [])} build_ms={build_ms} serialize_ms={serialize_ms} payload_bytes={payload_bytes} elapsed_ms={int((time.perf_counter()-started)*1000)}')
+        return result
+
+    def _build_catalog(self):
+        coverage = getattr(self.plugin, 'coverage', None)
         active, groups, coverage_info = self._groups()
         overall_summary = summary(
             [r for g in groups if not g.get('historical') for r in g.get('rows', [])],
@@ -311,6 +361,7 @@ class API:
         )
         raw_subs = getattr(coverage, '_rows', None) or []
         active_subs = [s for s in raw_subs if _sub_is_active(s)]
+        sub_index = subscription_index(active_subs)
         catalog_items = []
         for group in groups:
             rows = group.get('rows') or []
@@ -327,21 +378,9 @@ class API:
                 group_year = _extract_year(first_row)
             season = group.get('season') if group.get('season') is not None else (first_row.get('season') if is_tv else None)
             if is_tv:
-                matched_subs = [
-                    sub for sub in active_subs
-                    if sub.get('type') in ('电视剧', 'tv', None)
-                    and str(sub.get('media_id')) == group_media_id
-                    and cov_int(sub.get('season')) == cov_int(season)
-                ]
+                matched_subs = sub_index.get((normal_source(media_source), 'tv', group_media_id, cov_int(season)), [])
             else:
-                movie_ids = {str(r.get('media_id')) for r in rows if r.get('media_id') is not None}
-                if group_media_id:
-                    movie_ids.add(group_media_id)
-                matched_subs = [
-                    sub for sub in active_subs
-                    if sub.get('type') in ('电影', 'movie', None)
-                    and str(sub.get('media_id')) in movie_ids
-                ]
+                matched_subs = [sub for row in rows for sub in sub_index.get(subscription_key(row), [])]
             matched_subscription_ids = list(dict.fromkeys(
                 sub['id'] for sub in matched_subs if sub.get('id') is not None
             ))
@@ -351,11 +390,7 @@ class API:
                     return True
                 if r.get('inventory_state') in ('missing', 'unverified'):
                     if not _is_tv or r.get('media_type') == 'movie':
-                        return any(
-                            sub.get('type') in ('电影', 'movie', None)
-                            and str(sub.get('media_id')) == str(r.get('media_id'))
-                            for sub in active_subs
-                        )
+                        return bool(sub_index.get(subscription_key(r), []))
                     return any(_episode_covered(r.get('episode'), sub) for sub in _matched)
                 return False
 
@@ -447,31 +482,20 @@ class API:
                         'ignored': bool(r.get('ignored')),
                         'covered': _row_covered(r),
                         'subscription_ids': list(dict.fromkeys(
-                            sub['id'] for sub in active_subs
-                            if sub.get('type') in ('电影', 'movie', None)
-                            and str(sub.get('media_id')) == str(r.get('media_id'))
-                            and sub.get('id') is not None
+                            sub['id'] for sub in sub_index.get(subscription_key(r), []) if sub.get('id') is not None
                         )),
                     }
                     for r in rows if r.get('media_type') == 'movie'
                 ],
                 'actionable_targets': actionable_targets,
             })
-        key = (
-            active.get('generation') if active else None,
-            self.plugin.context.get('ignore_revision'),
-            getattr(coverage, '_at', None),
-            getattr(self.plugin, '_quick_sub_rev', 0),
-        )
-        result = {
+        return {
             'generation': active['generation'],
             'report': active,
             'summary': overall_summary,
             'items': catalog_items,
             'coverage': coverage_info,
         }
-        self.plugin._catalog_cache = (key, result)
-        return response(result)
 
     @guarded
     def report_summary(self, user=Depends(get_current_active_superuser)):
@@ -480,7 +504,7 @@ class API:
         coverage = getattr(self.plugin,'coverage',None)
         key = (active.get('generation') if active else None,
                self.plugin.context.get('ignore_revision'),
-               getattr(coverage,'_error',None))
+               getattr(coverage,'revision',None), getattr(coverage,'_error',None))
         cached = getattr(self.plugin,'_summary_cache',None)
         if cached and cached[0] == key:
             return response(cached[1])
@@ -564,17 +588,19 @@ class API:
         actor(user)
         tasks=self.store.list_all('tasks')
         active=[t for t in tasks if t.get('state') in ('QUEUED','RUNNING','PAUSED')]
+        if any(t.get('state') in ('QUEUED', 'RUNNING') for t in active) and hasattr(self.plugin, 'ensure_scheduled'):
+            self.plugin.ensure_scheduled()
         recent=sorted((t for t in tasks if t.get('state') not in ('QUEUED','RUNNING','PAUSED')),
                       key=lambda t:t.get('created_at') or '',reverse=True)[:12]
         def brief(task):
             return {k:task.get(k) for k in ('id','kind','state','phase','generation','source_generation',
-                'created_at','updated_at','requests','metadata_done','dirty_count','code','target_key') } | {
+                'created_at','updated_at','requests','metadata_done','identity_done','dirty_count','code','target_key') } | {
                 'error_count':len(task.get('errors') or []),
                 'metadata_pending':len(task.get('metadata_queue') or []),
                 'library_index':task.get('library_index',0),
                 'libraries':task.get('libraries') or [],
                 'offset':task.get('offset'),'total':task.get('total'),'pass_number':task.get('pass_number')}
-        return response(active + [brief(t) for t in recent])
+        return response([brief(t) for t in active] + [brief(t) for t in recent])
 
     @guarded
     def scan_get(self,record_id:str,user=Depends(get_current_active_superuser)):
@@ -653,123 +679,212 @@ class API:
         return response(self.plugin.action_service.reconcile(who,record_id))
 
     @guarded
-    def quick_subscribe(self, body: QuickSubscribeInput, user=Depends(get_current_active_superuser)):
+    def quick_actions(self, user=Depends(get_current_active_superuser)):
+        who = actor(user)
+        rows = QuickActionLog(self.store).recent(50)
+        return response([QuickActionLog.result(row) for row in rows if row.get('actor') == who])
+
+    @guarded
+    def quick_action(self, record_id: str, user=Depends(get_current_active_superuser)):
+        row = self._owned('quick_actions', record_id, user)
+        return response(QuickActionLog.result(row))
+
+    def _quick_target_rows(self, target):
+        if target['media_type'] != 'tv':
+            return []
+        active = self.store.get('state', 'active') or {}
+        if not active.get('generation'):
+            return []
+        group = self.store.get('groups:' + active['generation'],
+                               f"tv:{target['media_id']}:{target['season']}")
+        if not group:
+            return []
+        self._prepare_groups([group], active)
+        return [row for row in group.get('rows', []) if not row.get('ignored')
+                and row.get('eligibility') == 'eligible'
+                and row.get('inventory_state') in ('missing', 'unverified')]
+
+    def _quick_existing_result(self, target, matches, intent):
+        if not matches:
+            return None
+        active_matches = [row for row in matches if _sub_is_active(row)]
+        first = matches[0]
+        if not active_matches:
+            return ('CONFLICT_EXISTING_MODE', first.get('id'),
+                    '已有暂停或状态不明的订阅；请在 MP 管理订阅中核对，本次未修改')
+        if intent == 'upgrade' or target.get('best_version'):
+            upgraded = [row for row in active_matches if cov_int(row.get('best_version')) == 1]
+            if not upgraded:
+                return ('CONFLICT_EXISTING_MODE', first.get('id'),
+                        '已有普通订阅，不能自动转换为洗版；请在 MP 管理订阅中处理')
+            active_matches = upgraded
+        if target['media_type'] == 'tv':
+            missing = self._quick_target_rows(target)
+            if missing:
+                uncovered = [row.get('episode') for row in missing
+                             if not any(_episode_covered(row.get('episode'), sub) for sub in active_matches)]
+                if uncovered:
+                    eps = ', '.join(f'E{int(e):02d}' for e in uncovered[:12] if e is not None)
+                    return ('CONFLICT_EXISTING_RANGE', first.get('id'),
+                            f'现有订阅未覆盖 {eps or "当前缺口"}；请在 MP 管理订阅中核对范围，本次未修改')
+            elif any(any(row.get(k) not in (None, '', 0) for k in ('start_episode', 'total_episode', 'episode_group')) for row in active_matches):
+                return ('CONFLICT_EXISTING_RANGE', first.get('id'),
+                        '已有带范围限制的订阅，当前没有可核对的缺集报告；请在 MP 管理订阅中核对')
+        return ('SKIPPED_EXISTING', active_matches[0].get('id'), '已在订阅中，未重复创建或修改')
+
+    @guarded
+    def quick_subscribe(self, body: QuickSubscribeInput,
+                        idempotency_key: str | None = Header(default=None, alias='Idempotency-Key', max_length=64),
+                        user=Depends(get_current_active_superuser)):
         who = actor(user)
         if not self.plugin.config.get('subscription_enabled'):
             raise DomainError('CAPABILITY_UNAVAILABLE', '请先在设置中启用允许创建订阅')
-        unique_targets = []
-        seen = set()
-        for t in body.targets:
-            norm_source = 'themoviedb' if t.media_source in ('tmdb', 'themoviedb', '') else t.media_source
-            norm_season = int(t.season) if (t.media_type == 'tv' and t.season is not None) else None
-            dedup_key = (norm_source, t.media_type, str(t.media_id), norm_season)
-            if dedup_key not in seen:
-                seen.add(dedup_key)
-                unique_targets.append((t, norm_source, norm_season))
+        if not isinstance(idempotency_key, str):
+            idempotency_key = None
+        unique, seen = [], set()
+        for target in body.targets:
+            source = normal_source(target.media_source)
+            season = cov_int(target.season) if target.media_type == 'tv' else None
+            if not str(target.media_id).strip() or (target.media_type == 'tv' and (season is None or season < 0)):
+                raise DomainError('INVALID_TARGET', '电视剧订阅必须包含有效季号')
+            identity = (source, target.media_type, str(target.media_id), season)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            unique.append(dict(target.model_dump(), media_source=source, media_id=str(target.media_id), season=season))
+        log = QuickActionLog(self.store)
+        batch, execute = log.begin(who, body.intent, unique, idempotency_key)
+        if not execute:
+            return response(log.result(batch), message='返回此前请求的执行结果，未重复提交')
+        batch_id = batch['id']
         coverage = getattr(self.plugin, 'coverage', None)
         reader = getattr(coverage, 'reader', None)
-        all_subs = None
-        if reader and hasattr(reader, 'list_all'):
+        all_subs, read_error = [], None
+        try:
+            if reader and hasattr(reader, 'list_all'):
+                all_subs = list(reader.list_all() or [])
+            elif not reader:
+                from .adapters.host import SubscriptionReadAdapter
+                reader = SubscriptionReadAdapter()
+                all_subs = list(reader.list_all() or [])
+        except Exception as exc:
+            read_error = getattr(exc, 'code', type(exc).__name__)
+        index = subscription_index(all_subs)
+        known_ids = {str(row.get('id')) for row in all_subs if row.get('id') is not None}
+        logger.info(f'[MediaGaps] quick batch={batch_id} phase=start actor={who["name"]} intent={body.intent} targets={len(unique)}')
+        for target in unique:
+            started = time.perf_counter()
+            options = {key: target.get(key) for key in ('title', 'media_source', 'media_id', 'season')}
+            options['year'] = str(target['year']) if target.get('year') not in (None, '') else None
+            options['best_version'] = 1 if body.intent == 'upgrade' or target.get('best_version') else 0
+            options['best_version_full'] = 0
+            result_target = dict(options, media_type=target['media_type'], key=target.get('key'))
+            target_key = f"{target['media_source']}:{target['media_type']}:{target['media_id']}:{target['season']}"
+            result = {'target': result_target, 'status': 'FAILED', 'subscription_id': None, 'message': ''}
+            claimed, retain_lock = False, False
+            if read_error:
+                result.update(code='SUBSCRIPTION_READ_FAILED', message=f'读取现有订阅失败，本次未提交（{read_error}）')
+            else:
+                try:
+                    matches = index.get(subscription_key(target), [])
+                    if reader and not hasattr(reader, 'list_all') and hasattr(reader, 'matching'):
+                        matches = list(reader.matching(target) or [])
+                    existing = self._quick_existing_result(target, matches, body.intent)
+                    if existing:
+                        result.update(status=existing[0], code=existing[0], subscription_id=existing[1], message=existing[2])
+                        if existing[0] == 'SKIPPED_EXISTING':
+                            log.resolve_observed(target_key)
+                    elif not self._is_current():
+                        result.update(code='PLUGIN_RELOADED', message='插件已重载，本次尚未提交的目标已停止')
+                    elif (log.clear_lock(target_key) if body.force else None) or not log.claim(batch_id, target_key):
+                        result.update(status='UNKNOWN', code='ACTION_UNRESOLVED',
+                                      message='此目标已有执行中或结果未确认的请求，请核对已有结果；不会重复提交')
+                    else:
+                        claimed = True
+                        try:
+                            if hasattr(self.plugin, 'quick_subscribe_add'):
+                                host_result = self.plugin.quick_subscribe_add(options, target['media_type'], who['name'])
+                            else:
+                                from .adapters.host import SubscriptionCreateAdapter
+                                host_result = SubscriptionCreateAdapter().create_quick(options, target['media_type'], who['name'])
+                            sid, message = (host_result[0], host_result[1] if len(host_result) > 1 else '') if isinstance(host_result, tuple) else (host_result, '')
+                            if sid and '订阅已存在' in str(message):
+                                # MP's public add() returns an existing ID too.
+                                # exist_ok controls failure notification, not dedup.
+                                observed = []
+                                try:
+                                    if reader and hasattr(reader, 'matching'):
+                                        observed = list(reader.matching(target) or [])
+                                    elif reader and hasattr(reader, 'list_all'):
+                                        observed = [row for row in reader.list_all() or [] if subscription_key(row) == subscription_key(target)]
+                                except Exception:
+                                    pass
+                                existing_result = self._quick_existing_result(target, observed, body.intent) if observed else None
+                                if existing_result:
+                                    result.update(status=existing_result[0], code=existing_result[0],
+                                                  subscription_id=sid, message=existing_result[2])
+                                else:
+                                    retain_lock = True
+                                    result.update(status='UNKNOWN', code='EXISTING_ID_RETURNED', subscription_id=sid,
+                                                  message='宿主返回已有订阅，未新建；现有模式或范围尚未确认，请在 MP 中核对')
+                            elif sid and str(sid) not in known_ids:
+                                result.update(status='CREATED', code='CREATED', subscription_id=sid,
+                                              message=message or '订阅创建成功')
+                                known_ids.add(str(sid))
+                            elif sid:
+                                retain_lock = True
+                                result.update(status='UNKNOWN', code='EXISTING_ID_RETURNED', subscription_id=sid,
+                                              message='宿主返回已有订阅 ID，未将其计为新建；请核对实际订阅模式')
+                            else:
+                                result.update(code='HOST_REJECTED', message=message or '宿主未创建订阅')
+                        except Exception as exc:
+                            # After entering the write boundary, a lost response
+                            # is not proof of failure and must never be resent.
+                            retain_lock = True
+                            observed = []
+                            try:
+                                if reader and hasattr(reader, 'matching'):
+                                    observed = list(reader.matching(target) or [])
+                                elif reader and hasattr(reader, 'list_all'):
+                                    observed = [row for row in reader.list_all() or [] if subscription_key(row) == subscription_key(target)]
+                            except Exception:
+                                pass
+                            result.update(status='UNKNOWN', code='CREATE_RESULT_UNKNOWN',
+                                          subscription_id=observed[0].get('id') if observed else None,
+                                          observed_subscription_ids=[row.get('id') for row in observed],
+                                          message=f'创建回执未确认，已停止重复提交；请核对 MP 订阅（{str(exc)[:300]}）')
+                except Exception as exc:
+                    if claimed:
+                        retain_lock = True
+                        result.update(status='UNKNOWN', code='CREATE_RESULT_UNKNOWN', message='执行结果未确认，请核对订阅后再处理')
+                    else:
+                        result.update(code='SUBSCRIPTION_CHECK_FAILED', message=f'检查失败，本次未提交（{type(exc).__name__}）')
+            result['elapsed_ms'] = int((time.perf_counter() - started) * 1000)
+            batch = log.record(batch_id, result, target_key if claimed else None, retain_lock)
+            method = logger.info if result['status'] in ('CREATED', 'SKIPPED_EXISTING') else logger.warning
+            method(f'[MediaGaps] quick batch={batch_id} target={target_key} intent={body.intent} status={result["status"]} code={result.get("code")} host_id={result.get("subscription_id")} elapsed_ms={result["elapsed_ms"]} message={result["message"]}')
+        batch = log.complete(batch_id)
+        result = log.result(batch)
+        try:
+            log.trim(idempotency_days=self.plugin.config.get('idempotency_keep_days', 7))
+        except Exception:
+            logger.warning(f'[MediaGaps] quick batch={batch_id} receipt_cleanup_failed; execution results retained')
+        if coverage:
+            # An explicit user operation may refresh host state.  UI reads do
+            # not wait for this request and never perform this network call.
             try:
-                all_subs = [s for s in (reader.list_all() or []) if _sub_is_active(s)]
+                if reader and hasattr(reader, 'list_all'):
+                    coverage.accept_snapshot(reader.list_all())
             except Exception:
-                all_subs = []
-        created, skipped, failed = 0, 0, 0
-        results = []
-        for t, norm_source, norm_season in unique_targets:
-            best_version = 1 if (body.intent == 'upgrade' or t.best_version) else 0
-            options = {
-                'title': t.title,
-                'year': str(t.year) if t.year not in (None, '') else None,
-                'media_source': norm_source,
-                'media_id': str(t.media_id),
-                'season': norm_season,
-                'best_version': best_version,
-                'best_version_full': 0,
-            }
-            if body.intent == 'fill_gap':
-                existing = None
-                if all_subs is not None:
-                    for sub in all_subs:
-                        if str(sub.get('media_source') or 'themoviedb') != options['media_source']:
-                            continue
-                        if str(sub.get('media_id')) != options['media_id']:
-                            continue
-                        if t.media_type == 'movie' and sub.get('type') in ('电影', 'movie', None):
-                            existing = sub
-                            break
-                        if t.media_type == 'tv' and sub.get('type') in ('电视剧', 'tv', None) and cov_int(sub.get('season')) == options['season']:
-                            existing = sub
-                            break
-                elif reader and hasattr(reader, 'matching'):
-                    try:
-                        matches = [
-                            s for s in (reader.matching({
-                                'media_source': options['media_source'],
-                                'media_type': t.media_type,
-                                'media_id': options['media_id'],
-                                'season': options['season'],
-                            }) or [])
-                            if _sub_is_active(s)
-                        ]
-                        if matches:
-                            existing = matches[0]
-                    except Exception:
-                        existing = None
-                if existing is not None:
-                    results.append({
-                        'target': options,
-                        'status': 'SKIPPED_EXISTING',
-                        'subscription_id': existing.get('id'),
-                        'message': '已在订阅中',
-                    })
-                    skipped += 1
-                    continue
-            try:
-                if hasattr(self.plugin, 'quick_subscribe_add'):
-                    res = self.plugin.quick_subscribe_add(options, t.media_type, who['name'])
-                else:
-                    from .adapters.host import SubscriptionCreateAdapter
-                    res = SubscriptionCreateAdapter().create_quick(options, t.media_type, who['name'])
-                if isinstance(res, tuple):
-                    sid, msg = res[0], (res[1] if len(res) > 1 else '')
-                else:
-                    sid, msg = res, ''
-                if sid:
-                    results.append({
-                        'target': options,
-                        'status': 'CREATED',
-                        'subscription_id': sid,
-                        'message': msg or '订阅创建成功',
-                    })
-                    created += 1
-                else:
-                    results.append({
-                        'target': options,
-                        'status': 'FAILED',
-                        'subscription_id': None,
-                        'message': msg or '宿主未创建订阅',
-                    })
-                    failed += 1
-            except Exception as exc:
-                logger.warning(f'[MediaGaps] quick_subscribe failed media_id={options["media_id"]} err={exc}')
-                results.append({
-                    'target': options,
-                    'status': 'FAILED',
-                    'subscription_id': None,
-                    'message': str(exc) or '创建订阅异常',
-                })
-                failed += 1
-        if getattr(self.plugin, 'coverage', None):
-            self.plugin.coverage._at = 0.0
+                pass
+            coverage.invalidate()
         self.plugin._summary_cache = None
         self.plugin._catalog_cache = None
         self.plugin._quick_sub_rev = getattr(self.plugin, '_quick_sub_rev', 0) + 1
-        return response(
-            {'created': created, 'skipped': skipped, 'failed': failed, 'items': results},
-            'OK',
-            f'已创建 {created} 项订阅，跳过 {skipped} 项' + (f'，失败 {failed} 项' if failed else ''),
-        )
+        if hasattr(self.plugin, 'schedule_catalog'):
+            self.plugin.schedule_catalog(delay=1)
+        logger.info(f'[MediaGaps] quick batch={batch_id} phase=complete created={result["created"]} skipped={result["skipped"]} failed={result["failed"]} unknown={result["unknown"]} conflicts={result["conflicts"]}')
+        return response(result, 'OK', f'已创建 {result["created"]} 项订阅，跳过 {result["skipped"]} 项，待处理 {result["failed"]} 项')
 
     @guarded
     def rules(self,user=Depends(get_current_active_superuser)):

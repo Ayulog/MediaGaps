@@ -7,7 +7,7 @@ DEFAULTS = {
     'emby_page_size': 200, 'emby_rpm': 60, 'tmdb_rpm': 30, 'tmdb_concurrency': 2,
     'poll_minutes': 15, 'poll_overlap_minutes': 5, 'reconcile_cycle_days': 7,
     'poll_incremental': True, 'quiet_hours': '',
-    'cache_size_mib': 256, 'keep_generations': 2,
+    'cache_size_mib': 256, 'keep_generations': 5,
     'plan_ttl_seconds': 120, 'idempotency_keep_days': 7,
     'multi_episode_limit': 100, 'time_slice_seconds': 30,
     'mp_overlay_ttl_seconds': 60, 'recheck_evidence_minutes': 3 * 24 * 60,

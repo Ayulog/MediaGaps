@@ -16,9 +16,20 @@ assert 'v'+version in index['history']
 assert index['release'] is False
 assets=entry/'dist/assets'
 assert (assets/'remoteEntry.js').is_file()
+visited = set()
+def check_asset(name):
+    if name in visited:
+        return
+    visited.add(name)
+    path = assets / name
+    assert path.is_file(), f'Missing frontend import: {name}'
+    if path.suffix == '.js':
+        for dependency in re.findall(r'''["']\./([^"']+\.(?:js|css))["']''', path.read_text(encoding='utf-8')):
+            check_asset(dependency)
+check_asset('remoteEntry.js')
 for path in entry.rglob('*.py'): ast.parse(path.read_text(encoding='utf-8'))
 for path in assets.glob('*.css'):
     css=path.read_text(encoding='utf-8')
     assert '[data-v-' in css
     assert not re.search(r'(?:^|})\s*(?:html|body|:root|\*|\.v-|\.mdi-)[^{]*\{',css,re.M)
-print(f'Release structure, Python syntax, versions and CSS: PASS ({version})')
+print(f'Release structure, Python syntax, versions, frontend import graph ({len(visited)} assets) and CSS: PASS ({version})')

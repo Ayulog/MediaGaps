@@ -10,5 +10,5 @@ export default defineConfig({
     shared: { vue: { requiredVersion:false, import:false } },
   })],
   build: {target:'esnext', outDir:'../../plugins.v3/mediagaps/dist', emptyOutDir:false,
-    cssCodeSplit:true, minify:false},
+    cssCodeSplit:true, minify:'esbuild'},
 })

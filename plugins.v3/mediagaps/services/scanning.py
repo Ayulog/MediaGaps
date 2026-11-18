@@ -12,7 +12,7 @@ from ..domain.gaps import report_units, summary
 from .ledger import utcnow, digest
 from .polling import validate_page, enqueue_dirty
 from .cache import MetadataCache
-from .recheck import TargetRecheck, topology
+from .recheck import TargetRecheck, topology, semantic
 
 
 class ScanService:
@@ -35,7 +35,8 @@ class ScanService:
             task = {'id': uuid.uuid4().hex, 'kind': kind, 'state': 'QUEUED', 'phase': 'discover',
                     'context': self.context, 'created_at': utcnow(), 'generation': uuid.uuid4().hex,
                     'library_index': 0, 'offset': 0, 'total': None, 'requests': 0, 'not_before': 0,
-                    'metadata_queue': [], 'metadata_done': 0, 'errors': []}
+                    'metadata_queue': [], 'metadata_done': 0, 'metadata_errors': 0,
+                    'metadata_warnings': [], 'errors': []}
             if kind == 'poll':
                 task.update(since=since or active.get('observed_at'),
                             inventory_generation=active.get('inventory_generation', active['generation']),
@@ -102,13 +103,17 @@ class ScanService:
                     queue.append(work)
             if not queue and not identity_queue: raise DomainError('NO_METADATA_ERRORS')
             task = dict(old, id=uuid.uuid4().hex, generation=uuid.uuid4().hex,
-                        inventory_generation=inventory_generation, kind='metadata_retry',
+                        inventory_generation=inventory_generation, source_generation=old['generation'],
+                        kind='metadata_retry',
                         inventory_observed_at=old.get('inventory_observed_at', old['created_at']),
                         state='QUEUED', metadata_queue=[] if identity_queue else queue,
                         identity_queue=identity_queue, identity_done=0,
                         post_identity_phase='index', post_metadata_phase='publish',
                         phase='identity' if identity_queue else 'metadata',
-                        requests=0, not_before=0, errors=[], created_at=utcnow())
+                        requests=0, not_before=0, errors=[], metadata_errors=0, metadata_done=0,
+                        metadata_warnings=[], metadata_enqueued=None, created_at=utcnow())
+            task.pop('_logged_phase', None)
+            task.pop('retry_metadata_work', None)
             if identity_queue:
                 # Re-index after identity repair so the converted Item reaches
                 # title_items, diagnostics and a fresh metadata pass.
@@ -152,20 +157,47 @@ class ScanService:
             tx.put('state','active',dict(active,generation=generation,negative_evidence=None,
                 coverage='partial',code='RECHECK_REJECTED_USER_VIEW',observed_at=utcnow()))
 
-    def _refresh_metadata_queue(self, task, inventory):
-        """Queue only new titles/seasons/episodes for a full recheck.
+    @staticmethod
+    def _work_key(work):
+        kind = work.get('kind')
+        if kind == 'title':
+            return 'title:' + str(work.get('key'))
+        if kind == 'season':
+            return f"season:{work.get('id')}:{work.get('season')}"
+        return str(kind) + ':' + str(work.get('id'))
 
-        Existing groups are rebuilt from frozen metadata later; new discovery
-        must pass through the same metadata pipeline instead of disappearing
-        when ``dirty`` is cleared.
+    def _enqueue_metadata(self, task, work):
+        queued = task.get('metadata_enqueued')
+        if queued is None:
+            queued = {self._work_key(row): True for row in task.get('metadata_queue', [])}
+            task['metadata_enqueued'] = queued
+        key = self._work_key(work)
+        if key not in queued:
+            task.setdefault('metadata_queue', []).append(work)
+            queued[key] = True
+
+    def _pending_season(self, task, work):
+        warnings = task.setdefault('metadata_warnings', [])
+        if not any(self._work_key(row.get('work', {})) == self._work_key(work) for row in warnings):
+            warnings.append({'code': 'METADATA_EMPTY_SEASON_PENDING',
+                             'target': str(work['id']), 'work': dict(work)})
+
+    def _refresh_metadata_queue(self, task, inventory):
+        """Refresh expired expected metadata even when Emby has not changed.
+
+        Inventory changes discover new identities, while title/collection/season
+        TTLs discover new TMDB members that have never appeared in the library.
+        Existing fresh groups are rebuilt locally from their saved expected rows.
         """
         old_groups = self.store.list_all('groups:' + task['source_generation'])
-        old_units, old_seasons, old_titles, season_info = set(), {}, set(), {}
+        records = self.cache.records()
+        now = self.cache.clock()
+        old_units, old_seasons, old_titles, season_info = {}, {}, set(), {}
         for group in old_groups:
             for row in group.get('rows', []):
                 key = f"{row['media_source']}:{row['media_type']}:{row['media_id']}"
                 old_titles.add(key)
-                old_units.add((key, row.get('season'), row.get('episode')))
+                old_units.setdefault(key, set()).add((row.get('season'), row.get('episode')))
                 old_seasons.setdefault(key, set()).add(row.get('season'))
                 if row.get('media_type') == 'tv' and row.get('season') is not None:
                     season_info[(key, row['season'])] = {'title': group.get('title', row.get('title', '')),
@@ -176,46 +208,65 @@ class ScanService:
             inventory_units.setdefault(key, set()).add((unit.season, unit.episode))
             inventory_seasons.setdefault(key, set()).add(unit.season)
         dirty = {str(record.get('target')) for record in self.store.list_all('dirty')}
-        queue, queued_titles = [], set()
+        tracked = {record['key'] for record in self.store.list_all('tracked') if record.get('key')}
+        queued = {}
 
-        def add_title(key):
-            if key not in queued_titles:
-                queued_titles.add(key)
-                queue.append({'kind': 'title', 'key': key})
+        def fresh(cache_key):
+            record = records.get(cache_key) or {}
+            return record.get('value') is not None and record.get('expires_at', 0) > now
 
-        for key in sorted(inventory.titles):
+        def add(work):
+            key = self._work_key(work)
+            if key not in queued:
+                queued[key] = work
+            elif work.get('force_refresh'):
+                queued[key]['force_refresh'] = True
+
+        for key in sorted(set(inventory.titles) | tracked):
+            historical = key not in inventory.titles
             units = inventory_units.get(key, set())
             seasons = inventory_seasons.get(key, set())
-            if key not in old_titles:
-                add_title(key)
-                continue
-            if key in dirty:
-                add_title(key)
-                continue
             new_seasons = seasons - old_seasons.get(key, set())
-            if new_seasons:
-                # A new season has no frozen title/episode metadata; refreshing
-                # the title is the only honest way to learn its episode list.
-                add_title(key)
+            unexpected_units = units - old_units.get(key, set())
+            if key not in old_titles or key in dirty or new_seasons or not fresh('title:' + key):
+                add({'kind': 'title', 'key': key, 'historical': historical,
+                     'force_refresh': bool(new_seasons and key in old_titles)})
+            source, media_type, media_id = key.split(':')
+            if media_type != 'tv':
                 continue
-            old_units_for_title = {(s, e) for k, s, e in old_units if k == key}
-            for season in sorted((s for s in seasons if s is not None), key=lambda x: x):
-                new_units = {(s, e) for s, e in units if s == season} - {
-                    (s, e) for s, e in old_units_for_title if s == season}
-                if not new_units:
+            title = (records.get('title:' + key) or {}).get('value') or {}
+            known_seasons = set(old_seasons.get(key, set()))
+            known_seasons.update(s.get('season_number') for s in title.get('seasons', [])
+                                 if isinstance(s, dict))
+            known_seasons.update(seasons)
+            for season in sorted(s for s in known_seasons if type(s) is int and s >= 0):
+                if season == 0 and not self.config['include_specials']:
                     continue
-                info = season_info.get((key, season))
-                if info:
-                    source, media_type, media_id = key.split(':')
-                    queue.append({'kind': 'season', 'id': media_id, 'season': season,
-                                  'title': info['title'], 'poster': info['poster'],
-                                  'historical': info['historical']})
-                else:
-                    add_title(key)
-            # A new movie copy has season None and no season-level branch.
-            if units - old_units_for_title and any(s is None for s, _ in units):
-                add_title(key)
-        return queue
+                unexpected = any(s == season for s, _ in unexpected_units)
+                info = season_info.get((key, season)) or {
+                    'title': title.get('name') or inventory.titles.get(key, {}).get('title', ''),
+                    'poster': title.get('poster_path'), 'historical': historical}
+                work = {'kind': 'season', 'id': media_id, 'season': season, **info,
+                        'force_refresh': unexpected}
+                if fresh(f'season:{media_id}:{season}') and not unexpected:
+                    if (records[f'season:{media_id}:{season}']['value'].get('episodes') == []
+                            and (key, season) not in season_info):
+                        self._pending_season(task, work)
+                    continue
+                add(work)
+
+        for group in old_groups:
+            key = group.get('key', '')
+            if key.startswith('collection:') and not fresh(key):
+                add({'kind': 'collection', 'id': key.split(':', 1)[1], 'group': key,
+                     'title': group.get('title', ''), 'poster': group.get('poster'),
+                     'historical': group.get('historical', False)})
+        # Re-evaluate legacy failures once, independently of their old counters.
+        # Identity work is already reconstructed by the inventory identity pass.
+        for work in task.pop('retry_metadata_work', []):
+            if work.get('kind') in ('title', 'collection', 'season'):
+                add(dict(work))
+        return list(queued.values())
 
     def tick(self):
         if self.stopped(): return
@@ -232,11 +283,14 @@ class ScanService:
             task['state'] = 'FAILED'
             code = exc.code if isinstance(exc, DomainError) else 'SCAN_INTERNAL_ERROR'
             task['errors'].append({'code': code})
-            logger.warning(f'[MediaGaps] scan task={task["id"][:8]} kind={task.get("kind")} phase={task.get("phase")} failed code={code} elapsed_ms={int((time.perf_counter()-started)*1000)}')
+            logger.warning(f'[MediaGaps] scan task={task["id"][:8]} kind={task.get("kind")} phase={task.get("phase")} failed code={code} error_type={type(exc).__name__} elapsed_ms={int((time.perf_counter()-started)*1000)}')
         else:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
             if task.get('phase') != task.get('_logged_phase'):
                 task['_logged_phase'] = task.get('phase')
                 logger.info(f'[MediaGaps] scan task={task["id"][:8]} kind={task.get("kind")} phase={task.get("phase")} requests={task.get("requests",0)} metadata={task.get("metadata_done",0)} dirty={task.get("dirty_count",0)} elapsed_ms={int((time.perf_counter()-started)*1000)}')
+            elif elapsed_ms >= 2000:
+                logger.info(f'[MediaGaps] slow scan step task={task["id"][:8]} phase={task.get("phase")} metadata={task.get("metadata_done",0)} elapsed_ms={elapsed_ms}')
         task['updated_at'] = utcnow()
         with self.store.transaction() as tx:
             current = tx.get('tasks', task['id'])
@@ -245,6 +299,15 @@ class ScanService:
             # checkpoint but preserve PAUSED so resume does not repeat persisted IDs.
             if current['state']=='PAUSED': task['state']='PAUSED'
             tx.put('tasks', task['id'], task)
+        if task['state'] in ('SUCCEEDED', 'FAILED'):
+            from .schedule import record_scan_result
+            record_scan_result(self.store, self.config, task)
+            if task.get('kind') != 'poll':
+                try:
+                    from .retention import cleanup_generations
+                    cleanup_generations(self.store, int(self.config.get('keep_generations', 5)), vacuum=False)
+                except Exception:
+                    pass
 
     def _items(self, generation):
         offset = 0
@@ -375,11 +438,19 @@ class ScanService:
             with self.store.transaction() as tx:
                 for item in page['Items']:
                     item_id = str(item.get('Id') or '')
-                    if not item_id or item_id in task.get('poll_seen', {}):
+                    seen_key = lib['id'] + ':' + item_id
+                    if not item_id or seen_key in task.get('poll_seen', {}):
                         raise DomainError('POLL_PAGINATION_DRIFT')
-                    task.setdefault('poll_seen', {})[item_id] = 1
+                    task.setdefault('poll_seen', {})[seen_key] = 1
                     key = self._dirty_target(task, item)
                     if not key:
+                        previous = tx.get('items:' + task['inventory_generation'], item_id)
+                        if previous and semantic(previous) == semantic(item):
+                            # Already represented by the full inventory and its
+                            # identity diagnostics. Poll overlap must not turn an
+                            # unchanged unidentified item into endless full scans.
+                            task['unchanged_unidentified'] = int(task.get('unchanged_unidentified', 0)) + 1
+                            continue
                         task['poll_complete'] = False
                         tx.put('state', 'reconcile_required', {'required': True, 'reason': 'POLL_UNKNOWN_IDENTITY'})
                         continue
@@ -407,7 +478,7 @@ class ScanService:
                     tx.put('state', 'poll_state', state)
                     tx.put('state', 'reconcile_required', {'required': True, 'reason': 'POLL_INCOMPLETE'})
                 else:
-                    tx.put('state', 'poll_state', {
+                    state.update({
                         'last_poll_at': task.get('poll_started_at') or utcnow(),
                         'watermark': task.get('poll_started_at') or utcnow(),
                         'completed_at': utcnow(), 'since': task.get('since'),
@@ -417,6 +488,7 @@ class ScanService:
                         'query_contract': 'min-date-last-saved-v1',
                         'reconcile_required': state.get('reconcile_required', False),
                     })
+                    tx.put('state', 'poll_state', state)
             if incomplete:
                 raise DomainError('POLL_INCOMPLETE')
             task['state'] = 'SUCCEEDED'
@@ -474,7 +546,8 @@ class ScanService:
                 title_keys = {unit.title.key for unit, _ in expected}
                 historical = not any(key in current_titles for key in title_keys)
                 work = {'kind':'season' if group['key'].startswith('tv:') else 'collection',
-                        'season':group.get('season'), 'historical':historical}
+                        'season':group.get('season'), 'historical':historical,
+                        'metadata_stale': group.get('metadata_stale')}
                 self._group(task, group['key'], group['title'], group.get('poster'), expected, work)
             task['rebuild_offset'] += len(groups)
             if len(groups) < 100:
@@ -488,9 +561,15 @@ class ScanService:
             adapter = self.metadata_factory()
             try:
                 self._metadata(task, work, adapter)
-            except DomainError as exc:
-                task['errors'].append({'code': exc.code, 'target': work.get('key', str(work.get('id'))), 'work': dict(work)})
+                if work.get('metadata_stale'):
+                    task['errors'].append({'code': work.get('metadata_stale_reason', 'METADATA_REFRESH_FAILED'),
+                        'target': work.get('key', str(work.get('id'))), 'work': dict(work), 'stale': True})
+                    task['metadata_errors'] = int(task.get('metadata_errors', 0)) + 1
+            except Exception as exc:
+                code = exc.code if isinstance(exc, DomainError) else 'METADATA_REFRESH_FAILED'
+                task['errors'].append({'code': code, 'target': work.get('key', str(work.get('id'))), 'work': dict(work)})
                 task['metadata_errors'] = int(task.get('metadata_errors', 0)) + 1
+                logger.warning(f'[MediaGaps] metadata kind={work.get("kind")} code={code} error_type={type(exc).__name__}')
             queue.pop(0)
             task['metadata_done'] += 1
             self._maybe_publish_partial(task)
@@ -514,7 +593,8 @@ class ScanService:
                     tx.put('state', 'context', context)
                     self.context['scope_revision'] = revisions['scope']
                 tx.put('state', 'revisions', {'policy': int(revisions.get('policy', 1)),
-                                              'scope': int(revisions.get('scope', 1))})
+                                              'scope': int(revisions.get('scope', 1)),
+                                              'ignore': int(revisions.get('ignore', 1))})
                 report_rows = [row for group in tx.list_all('groups:' + task['generation'])
                                if not group.get('historical') for row in group.get('rows', [])]
                 report_summary = summary(report_rows, not bool(task['errors']), verified)
@@ -529,22 +609,29 @@ class ScanService:
                     'inventory_generation': task.get('inventory_generation', task['generation']),
                     'inventory_observed_at': task.get('inventory_observed_at', task['created_at']),
                     'existence_contract': 'emby-4.10.2.0-virtual-only' if task['server'].get('version') == '4.10.2.0' else 'explicit-location-type',
-                    'metadata_complete': not task['errors'], 'server': task['server'], 'libraries': task['libraries'],
+                    'metadata_complete': not task['errors'],
+                    'metadata_pending_count': len(task.get('metadata_warnings', [])),
+                    'server': task['server'], 'libraries': task['libraries'],
                     'summary': report_summary})
                 if task['kind'] == 'target_refresh':
-                    # Only a fully processed discovery pass may consume dirty.
-                    if not task.get('metadata_errors'):
-                        for key in tx.keys('dirty'):
+                    # The inventory pass has reconciled these changes. Metadata
+                    # failures retain explicit retry work and retry separately;
+                    # they must not re-run both full Emby passes indefinitely.
+                    for key, revision in task.get('dirty_snapshot', {}).items():
+                        current_dirty = tx.get('dirty', key)
+                        if current_dirty and current_dirty.get('revision', 0) <= revision:
                             tx.remove('dirty', key)
-                        tx.put('state', 'reconcile_required', {'required': False})
-                    else:
-                        tx.put('state', 'reconcile_required', {'required': True,
-                                 'reason': 'TARGET_REFRESH_METADATA_PENDING'})
+                    tx.put('state', 'reconcile_required', {'required': False})
                     # poll_state is a read-only progress snapshot; keeping a
                     # stale reconcile flag here would restart a full recheck
                     # forever even after the authoritative state was cleared.
                     poll_state = tx.get('state', 'poll_state', {}) or {}
                     poll_state['reconcile_required'] = {'required': False}
+                    poll_state['last_reconcile_at'] = utcnow()
+                    # This full scope covers earlier unknown poll identities.
+                    # Advance only to the start, preserving overlap and changes
+                    # that arrived while the inventory was being enumerated.
+                    poll_state['watermark'] = max(poll_state.get('watermark') or '', task['created_at'])
                     tx.put('state', 'poll_state', poll_state)
             task['state'] = 'SUCCEEDED'
             task['phase'] = 'done'
@@ -556,7 +643,7 @@ class ScanService:
         Existing full reports are left untouched while they refresh; only a
         first scan (or an already partial report) exposes the partial cards.
         """
-        if task['kind'] != 'baseline':
+        if task['kind'] != 'baseline' or self.stopped():
             return
         active = self.store.get('state', 'active')
         if active and not active.get('partial'):
@@ -571,6 +658,11 @@ class ScanService:
             return
         generation = uuid.uuid4().hex
         with self.store.transaction() as tx:
+            if task.get('id'):
+                current = tx.get('tasks', task['id'])
+                if (not current or current.get('state') not in ('QUEUED', 'RUNNING')
+                        or self.stopped() or tx.get('state', 'context') != task.get('context')):
+                    return
             for group in tx.list('groups:' + task['generation'], 100000):
                 tx.put('groups:' + generation, group['key'], group)
             tx.put('diagnostics', generation, tx.get('diagnostics', task['generation'], {'items': []}))
@@ -588,20 +680,30 @@ class ScanService:
             })
         task['partial_stage'] = stage + 1
 
-    def _metadata_value(self, work, cache_key, ttl, fetch):
+    def _metadata_value(self, work, cache_key, ttl, fetch, validate=lambda value: None):
         record = self.cache.get_record(cache_key)
-        data = self.cache.get(cache_key)
-        if data is not None:
-            return data
+        work.pop('metadata_stale', None)
+        work.pop('metadata_stale_reason', None)
+        previous = record.get('value') if record else None
+        previous_valid = previous is not None
+        if previous_valid:
+            try:
+                validate(previous)
+            except (DomainError, TypeError, ValueError):
+                previous_valid = False
+        if (previous_valid and not work.get('force_refresh')
+                and record.get('expires_at', 0) > self.cache.clock()):
+            return previous
         try:
             data = fetch()
+            validate(data)
             self.cache.put(cache_key, data, ttl)
             return data
         except Exception as exc:
-            if record and record.get('value') is not None:
+            if previous_valid:
                 work['metadata_stale'] = record.get('first_stored_at') or record.get('stored_at')
                 work['metadata_stale_reason'] = getattr(exc, 'code', 'METADATA_REFRESH_FAILED')
-                return record['value']
+                return previous
             raise
 
     def _metadata(self, task, work, adapter):
@@ -609,14 +711,21 @@ class ScanService:
         if work['kind'] == 'title':
             source, media_type, media_id = work['key'].split(':')
             cache_key = 'title:' + work['key']
-            data = self._metadata_value(work, cache_key, self._ttl(work, {}), lambda: adapter.title(media_type, media_id))
+            def validate_title(data):
+                if not isinstance(data, dict):
+                    raise DomainError('METADATA_PENDING')
+                if media_type == 'tv' and not isinstance(data.get('seasons'), list):
+                    raise DomainError('METADATA_PENDING')
+            data = self._metadata_value(work, cache_key, self._ttl(work, {}),
+                                        lambda: adapter.title(media_type, media_id), validate_title)
             if media_type == 'movie':
                 collection = data.get('belongs_to_collection')
                 if collection and collection.get('id'):
                     key = 'collection:' + str(collection['id'])
-                    if not self.store.get('groups:'+generation, key) and not any(q.get('group') == key for q in task['metadata_queue']):
-                        task['metadata_queue'].append({'kind': 'collection', 'id': str(collection['id']), 'group': key,
-                            'title': collection.get('name', ''), 'poster': collection.get('poster_path'), 'historical': work.get('historical', False)})
+                    if not self.store.get('groups:'+generation, key):
+                        self._enqueue_metadata(task, {'kind': 'collection', 'id': str(collection['id']), 'group': key,
+                            'title': collection.get('name', ''), 'poster': collection.get('poster_path'),
+                            'historical': work.get('historical', False)})
                 else:
                     self._group(task, 'movie:'+media_id, data.get('title', ''), data.get('poster_path'),
                                 [(Unit(TitleKey(source, 'movie', media_id)), {'title': data.get('title', ''), 'date': data.get('release_date')})], work)
@@ -626,8 +735,10 @@ class ScanService:
                     n = season.get('season_number')
                     if type(n) is not int or n < 0: raise DomainError('NUMBERING_SUSPECT')
                     if n == 0 and not self.config['include_specials']: continue
-                    task['metadata_queue'].append({'kind': 'season', 'id': media_id, 'season': n,
-                        'title': data.get('name', ''), 'poster': data.get('poster_path'), 'historical': work.get('historical', False)})
+                    self._enqueue_metadata(task, {'kind': 'season', 'id': media_id, 'season': n,
+                        'title': data.get('name', ''), 'poster': data.get('poster_path'),
+                        'historical': work.get('historical', False),
+                        'force_refresh': work.get('force_refresh', False)})
         elif work['kind'] == 'collection':
             cache_key = 'collection:' + str(work['id'])
             data = self._metadata_value(work, cache_key, 7 * 86400, lambda: adapter.collection(work['id']))
@@ -635,14 +746,33 @@ class ScanService:
             self._group(task, work['group'], work['title'], work['poster'], expected, work)
         elif work['kind'] == 'season':
             cache_key = f"season:{work['id']}:{work['season']}"
-            data = self._metadata_value(work, cache_key, 6 * 3600, lambda: adapter.title('tv', work['id'], work['season']))
-            if 'episodes' not in data: raise DomainError('METADATA_PENDING')
-            if not data['episodes']: raise DomainError('METADATA_EMPTY_SEASON')
+            group_key = f"tv:{work['id']}:{work['season']}"
+            previous_group = self.store.get('groups:' + task.get('source_generation', ''), group_key) or {}
+            title_items = self.store.get('title_items:' + task.get('inventory_generation', generation),
+                                        f"themoviedb:tv:{work['id']}", {'items': []})['items']
+            known_episodes = bool(previous_group.get('rows')) or any(
+                item.get('Type') == 'Episode' and item.get('ParentIndexNumber') == work['season']
+                for item in title_items)
+
+            def validate_season(data):
+                if not isinstance(data, dict) or not isinstance(data.get('episodes'), list):
+                    raise DomainError('METADATA_PENDING')
+                if not data['episodes'] and known_episodes:
+                    raise DomainError('METADATA_EMPTY_SEASON')
+
+            data = self._metadata_value(work, cache_key, 6 * 3600,
+                lambda: adapter.title('tv', work['id'], work['season']), validate_season)
+            if not data['episodes']:
+                # Announced seasons often have no published episode list yet.
+                # Keep them pending; do not fabricate absence or repeatedly
+                # restart an otherwise successful full inventory scan.
+                self._pending_season(task, work)
+                return
             expected = []
             for episode in data['episodes']:
                 unit = Unit(TitleKey('themoviedb', 'tv', work['id']), work['season'], episode.get('episode_number'))
                 expected.append((unit, {'title': work['title'], 'episode_title': episode.get('name'), 'date': episode.get('air_date')}))
-            self._group(task, f"tv:{work['id']}:{work['season']}", work['title'], work['poster'], expected, work)
+            self._group(task, group_key, work['title'], work['poster'], expected, work)
 
     def _ttl(self, work, data):
         if work['kind'] == 'season':

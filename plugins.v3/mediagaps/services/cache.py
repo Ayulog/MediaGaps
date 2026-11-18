@@ -15,6 +15,7 @@ from .ledger import utcnow
 
 class MetadataCache:
     NS = 'cache:metadata'
+    USAGE_KEY = 'metadata_cache_usage_v1'
 
     def __init__(self, store, clock=time.time, max_bytes=0):
         self.store, self.clock, self.max_bytes = store, clock, int(max_bytes or 0)
@@ -30,50 +31,81 @@ class MetadataCache:
             return None
         return record.get('value')
 
+    @staticmethod
+    def _size(record):
+        return len(json.dumps(record, ensure_ascii=False, sort_keys=True,
+                              separators=(',', ':')).encode('utf-8'))
+
+    def records(self):
+        """Read the cache in pages, never one SELECT per metadata key."""
+        with self.store.transaction() as tx:
+            return dict(zip(tx.keys(self.NS), tx.list_all(self.NS)))
+
+    def _usage(self, tx):
+        usage = tx.get('state', self.USAGE_KEY)
+        if not isinstance(usage, dict) or 'bytes' not in usage or 'count' not in usage:
+            # One lazy migration of existing caches; plugin startup does not
+            # deserialize the cache and every subsequent write is incremental.
+            rows = tx.list_all(self.NS)
+            usage = {'bytes': sum(self._size(row) for row in rows), 'count': len(rows)}
+        return usage
+
     def put(self, key, value, ttl_seconds):
         if ttl_seconds <= 0:
             return
-        previous = self.get_record(key) or {}
-        record = {'value': value, 'expires_at': self.clock() + int(ttl_seconds),
-                  'stored_at': utcnow(),
-                  'first_stored_at': previous.get('first_stored_at') or previous.get('stored_at') or utcnow()}
         with self.store.transaction() as tx:
+            previous = tx.get(self.NS, key)
+            usage = self._usage(tx)
+            record = {'value': value, 'expires_at': self.clock() + int(ttl_seconds),
+                      'stored_at': utcnow(),
+                      'first_stored_at': (previous or {}).get('first_stored_at')
+                          or (previous or {}).get('stored_at') or utcnow()}
             tx.put(self.NS, key, record)
+            usage['bytes'] = max(0, usage['bytes'] - (self._size(previous) if previous else 0)) + self._size(record)
+            usage['count'] += int(previous is None)
+            self._evict(tx, usage)
+            tx.put('state', self.USAGE_KEY, usage)
         self._stats_value = None
-        self._evict()
 
-    def _evict(self):
-        if self.max_bytes <= 0:
+    def _evict(self, tx, usage):
+        if self.max_bytes <= 0 or usage['bytes'] <= self.max_bytes:
             return
-        items = []
-        for key in self.store.keys(self.NS):
-            record = self.get_record(key)
-            if not record:
-                continue
-            size = len(json.dumps(record, ensure_ascii=False).encode())
-            items.append((record.get('first_stored_at') or record.get('stored_at') or '', size, key))
-        total = sum(size for _, size, _ in items)
+        # Fetch candidates together only when over budget. Leave headroom so
+        # writes near the limit do not repeatedly sort the whole cache.
+        rows = zip(tx.keys(self.NS), tx.list_all(self.NS))
+        items = [(record.get('first_stored_at') or record.get('stored_at') or '',
+                  self._size(record), key) for key, record in rows]
+        target = int(self.max_bytes * 0.9)
         for _, size, key in sorted(items):
-            if total <= self.max_bytes:
+            if usage['bytes'] <= target:
                 break
-            with self.store.transaction() as tx:
-                tx.remove(self.NS, key)
-            total -= size
-        self._stats_value = None
+            tx.remove(self.NS, key)
+            usage['bytes'] = max(0, usage['bytes'] - size)
+            usage['count'] = max(0, usage['count'] - 1)
 
     def remove(self, key):
         with self.store.transaction() as tx:
+            previous = tx.get(self.NS, key)
+            usage = self._usage(tx)
             tx.remove(self.NS, key)
+            if previous:
+                usage['bytes'] = max(0, usage['bytes'] - self._size(previous))
+                usage['count'] = max(0, usage['count'] - 1)
+            tx.put('state', self.USAGE_KEY, usage)
+        self._stats_value = None
 
     def purge_expired(self):
         removed = 0
         now = self.clock()
-        for key in self.store.keys(self.NS):
-            record = self.get_record(key)
-            if record and record.get('expires_at', 0) <= now:
-                with self.store.transaction() as tx:
+        with self.store.transaction() as tx:
+            usage = self._usage(tx)
+            for key, record in zip(tx.keys(self.NS), tx.list_all(self.NS)):
+                if record.get('expires_at', 0) <= now:
                     tx.remove(self.NS, key)
-                removed += 1
+                    usage['bytes'] = max(0, usage['bytes'] - self._size(record))
+                    usage['count'] = max(0, usage['count'] - 1)
+                    removed += 1
+            tx.put('state', self.USAGE_KEY, usage)
         self._stats_value = None
         return removed
 

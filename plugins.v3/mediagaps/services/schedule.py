@@ -5,6 +5,58 @@ from zoneinfo import ZoneInfo
 from .ledger import utcnow
 
 
+def _retry_family(kind):
+    return 'poll' if kind == 'poll' else ('metadata' if kind == 'metadata_retry' else 'reconcile')
+
+
+def _set_retry(retries, family, config, code, task_id=None):
+    previous = retries.get(family) or {}
+    failures = min(int(previous.get('failures', 0)) + 1, 12)
+    base_seconds = max(60, int(config.get('poll_minutes', 15)) * 60)
+    delay = min(6 * 3600, base_seconds * (2 ** min(failures - 1, 8)))
+    row = {'failures': failures, 'code': code, 'task_id': task_id,
+           'retry_at': (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(),
+           'delay_seconds': delay, 'updated_at': utcnow()}
+    retries[family] = row
+    return row
+
+
+def record_scan_result(store, config, task):
+    """Persist bounded retry timing separately from immutable task history."""
+    family = _retry_family(task.get('kind'))
+    with store.transaction() as tx:
+        retries = tx.get('state', 'scan_retry', {}) or {}
+        poll_state = tx.get('state', 'poll_state', {}) or {}
+        if task.get('state') == 'FAILED':
+            errors = task.get('errors') or []
+            code = (errors[-1].get('code') if errors else None) or 'SCAN_FAILED'
+            row = _set_retry(retries, family, config, code, task.get('id'))
+            if family == 'metadata':
+                poll_state['next_metadata_retry_at'] = row['retry_at']
+        elif task.get('state') == 'SUCCEEDED':
+            if family != 'metadata':
+                retries.pop(family, None)
+            if task.get('kind') != 'poll':
+                work_errors = [error for error in task.get('errors', [])
+                               if isinstance(error.get('work'), dict)]
+                if work_errors:
+                    row = _set_retry(retries, 'metadata', config, work_errors[-1].get('code'), task.get('id'))
+                    poll_state['metadata_retry_task_id'] = task['id']
+                    poll_state['next_metadata_retry_at'] = row['retry_at']
+                else:
+                    retries.pop('metadata', None)
+                    poll_state.pop('metadata_retry_task_id', None)
+                    poll_state.pop('next_metadata_retry_at', None)
+                if task.get('kind') in ('baseline', 'metadata_retry') and not work_errors:
+                    # The user already requested this scan. Complete its initial
+                    # absence check once in the background; never create a subscription.
+                    tx.put('state', 'reconcile_required', {'required': True,
+                        'reason': 'BASELINE_RECHECK_REQUIRED' if task['kind'] == 'baseline'
+                                  else 'METADATA_RECOVERED_RECHECK'})
+        tx.put('state', 'scan_retry', retries)
+        tx.put('state', 'poll_state', poll_state)
+
+
 def _parse(value):
     if not isinstance(value, str):
         return None
@@ -44,33 +96,48 @@ class ScanScheduler:
         if _quiet(self.config):
             return None
         now = datetime.now(timezone.utc)
+        retries = self.store.get('state', 'scan_retry', {}) or {}
+        def ready(family):
+            retry_at = _parse((retries.get(family) or {}).get('retry_at'))
+            return retry_at is None or now >= retry_at
         poll_state = self.store.get('state', 'poll_state', {}) or {}
         authoritative = self.store.get('state', 'reconcile_required', {}) or {}
         if (authoritative.get('required')):
-            return 'reconcile'
+            # 0.4.0 persisted this flag for metadata-only failures. Migrate its
+            # meaning to a bounded metadata retry instead of another full scan.
+            if authoritative.get('reason') == 'TARGET_REFRESH_METADATA_PENDING':
+                active_task = next((task for task in tasks
+                                    if task.get('generation') == active['generation']), None)
+                if active_task and any(error.get('work') for error in active_task.get('errors', [])):
+                    return 'metadata_retry' if ready('metadata') else None
+            return 'reconcile' if ready('reconcile') else None
         if poll_state.get('server_id') and active.get('server'):
             if poll_state['server_id'] != (active.get('server') or {}).get('id'):
-                return 'reconcile'
+                return 'reconcile' if ready('reconcile') else None
         if poll_state.get('libraries') and active.get('libraries'):
             if sorted((x.get('id'), x.get('type', 'mixed')) for x in poll_state['libraries']) != \
                sorted((x.get('id'), x.get('type', 'mixed')) for x in active['libraries']):
-                return 'reconcile'
+                return 'reconcile' if ready('reconcile') else None
         last_reconcile = _parse(poll_state.get('last_reconcile_at'))
         if last_reconcile is None:
             last_reconcile = _parse(poll_state.get('last_reconcile_attempt'))
         if last_reconcile is None:
             last_reconcile = _parse(active.get('observed_at'))
         if last_reconcile is None or now - last_reconcile >= timedelta(days=self.config['reconcile_cycle_days']):
-            return 'reconcile'
+            return 'reconcile' if ready('reconcile') else None
+        if poll_state.get('metadata_retry_task_id'):
+            next_metadata = _parse(poll_state.get('next_metadata_retry_at'))
+            if ready('metadata') and (next_metadata is None or now >= next_metadata):
+                return 'metadata_retry'
         if self.store.list('dirty', 1):
             last_dirty = _parse(poll_state.get('last_dirty_recheck_attempt'))
-            if last_dirty is None or now - last_dirty >= timedelta(minutes=self.config['poll_minutes']):
+            if ready('reconcile') and (last_dirty is None or now - last_dirty >= timedelta(minutes=self.config['poll_minutes'])):
                 return 'recheck'
         if self.config.get('poll_incremental'):
-            last_poll = (_parse(poll_state.get('last_poll_at'))
-                         or _parse(poll_state.get('last_poll_attempt'))
-                         or _parse(active.get('observed_at')))
-            if last_poll is None or now - last_poll >= timedelta(minutes=self.config['poll_minutes']):
+            poll_times = [value for value in (_parse(poll_state.get('last_poll_at')),
+                          _parse(poll_state.get('last_poll_attempt'))) if value is not None]
+            last_poll = max(poll_times) if poll_times else _parse(active.get('observed_at'))
+            if ready('poll') and (last_poll is None or now - last_poll >= timedelta(minutes=self.config['poll_minutes'])):
                 return 'poll'
         return None
 
@@ -82,6 +149,25 @@ class ScanScheduler:
 
     def start_due(self):
         kind = self.due()
+        try:
+            return self._start(kind)
+        except Exception as exc:
+            if kind:
+                with self.store.transaction() as tx:
+                    retries = tx.get('state', 'scan_retry', {}) or {}
+                    _set_retry(retries, _retry_family(kind), self.config,
+                               getattr(exc, 'code', 'SCHEDULE_START_FAILED'))
+                    tx.put('state', 'scan_retry', retries)
+            raise
+
+    def _start(self, kind):
+        if kind == 'metadata_retry':
+            active = self.store.get('state', 'active')
+            task = next((task for task in self.store.list_all('tasks')
+                         if task.get('generation') == active['generation']), None)
+            if not task:
+                return None
+            return self.scanner.retry_metadata(task['id'])
         if kind in ('reconcile', 'recheck'):
             if kind == 'reconcile':
                 self._mark('last_reconcile_attempt')

@@ -1,0 +1,1 @@
+import{M as a,a as r}from"./MediaGaps__mf_v__runtimeInit__mf_v__-Br7aS0Qz.js";const{loadShare:n}=r,{initPromise:i}=a,c=i.then(e=>n("vue",{customShareInfo:{shareConfig:{singleton:!1,strictVersion:!1,requiredVersion:"^3.5.22"}}})),f=await c.then(e=>e());var l=f;const h=(e,s)=>{const o=e.__vccOpts||e;for(const[t,_]of s)o[t]=_;return o};export{l as M,h as _};

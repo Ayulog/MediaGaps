@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick, inject } from 'vue'
+import { ref, shallowRef, markRaw, reactive, toRefs, computed, watch, onMounted, onUnmounted, nextTick, inject } from 'vue'
 import { client } from './api'
+import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets, uniqueTargets, targetFromItem, targetFromMovie, targetKey, chunkTargets, subscriptionState, numberOrNull, singleMovieCard } from './catalog'
+import { readCatalogPreview, writeCatalogPreview } from './catalog-cache'
+import { createRefreshCoordinator } from './refresh-coordinator'
 
 type AnyItem = Record<string, any>
 
@@ -18,28 +21,67 @@ const hostToast = inject<any>('moviepilot:toast', null) || sdk?.ui?.toast || nul
 const nativeSubscribeFn = inject<any>('moviepilot:nativeSubscribe', props.nativeSubscribe || null) || sdk?.subscriptions?.create || null
 const subscriptionManagerFn = inject<any>('moviepilot:subscriptionManager', props.subscriptionManager || null) || sdk?.subscriptions?.manage || null
 
-const request = (method: string, path: string, body?: unknown, key?: string) =>
-  client(props.api, props.pluginId)(method, path, body, key)
+const request = (method: string, path: string, body?: unknown, key?: string, timeoutMs = 15000) =>
+  client(props.api, props.pluginId)(method, path, body, key, timeoutMs)
 
+const pageElement = ref<HTMLElement | null>(null)
+const theme = ref<'light' | 'dark'>('light')
 const tab = ref<'gaps' | 'ignore' | 'settings'>('gaps')
-const loading = ref(false)
+const activityCount = ref(0)
+const loading = computed(() => activityCount.value > 0)
+const busyKeys = ref(new Set<string>())
 const error = ref('')
 const toast = ref<{ message: string; type: 'success' | 'info' | 'warning' | 'error' } | null>(null)
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let disposed = false
+let coverageTimer: ReturnType<typeof setTimeout> | null = null
+let scanTimer: ReturnType<typeof setTimeout> | null = null
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let coverageRefreshAttempts = 0
+let scanPollErrors = 0
+let themeCleanup: (() => void) | undefined
+let themeObserver: MutationObserver | undefined
 
-const catalog = ref<any>(null)
-const catalogItems = ref<AnyItem[]>([])
-const searchQuery = ref('')
-const statusFilter = ref('actionable')
-const typeFilter = ref('all')
-const groupTvSeasons = ref(true)
-const sortBy = ref('missing_desc')
-const viewMode = ref<'grid' | 'list'>('grid')
-const renderLimit = ref(120)
+function identityScope() {
+  let snapshot: any = null
+  try { snapshot = sdk?.environment?.getSnapshot?.() } catch {}
+  const userId = snapshot?.user?.id ?? snapshot?.currentUser?.id ?? sdk?.context?.userId
+  const instanceId = sdk?.context?.instanceId ?? sdk?.context?.pluginId ?? props.pluginId
+  const base = `${window.location.origin}:${props.pluginId}:${instanceId}`
+  return { preferences: `${base}:${userId ?? 'preferences'}`, preview: userId == null ? null : `${base}:${userId}` }
+}
+const storageScope = identityScope()
+const preferenceKey = `mediagaps:preferences:v2:${storageScope.preferences}`
+function restoredPreferences() {
+  try { return normalizePreferences(JSON.parse(localStorage.getItem(preferenceKey) || '{}')) }
+  catch { return normalizePreferences({}) }
+}
+const preferences = reactive(restoredPreferences())
+const { searchQuery, statusFilter, typeFilter, gapFilter, subscriptionFilter, seasonGapFilter,
+  yearMin, yearMax, completionMin, completionMax, missingMin, groupTvSeasons, sortBy, sortDirection, viewMode } = toRefs(preferences)
+const moreFilters = ref(false)
+const catalog = shallowRef<any>(null)
+const catalogItems = shallowRef<AnyItem[]>([])
+const catalogRefreshing = ref(false)
+const catalogFetched = ref(false)
+const catalogError = ref('')
+const catalogPreview = computed(() => Boolean(catalog.value?.preview))
+const mutationsReady = computed(() => catalogFetched.value && !catalogPreview.value && Boolean(catalog.value?.report))
+const renderLimit = ref(48)
 const selectedKeys = ref<string[]>([])
 const lastSelectIndex = ref<number | null>(null)
+const operationResults = shallowRef<AnyItem[]>([])
+const resultLimit = ref(50)
+const batchProgress = ref<{ done: number; total: number } | null>(null)
+const lastIntent = ref<'fill_gap' | 'upgrade'>('fill_gap')
+const retryableTargets = computed(() => operationResults.value.filter(r => ['FAILED', 'NOT_SENT', 'UNKNOWN'].includes(r.status)).map(r => r.originalTarget))
+const resultCounts = computed(() => ({
+  created: operationResults.value.filter(r => r.status === 'CREATED').length,
+  skipped: operationResults.value.filter(r => r.status === 'SKIPPED_EXISTING').length,
+  failed: operationResults.value.filter(r => !['CREATED', 'SKIPPED_EXISTING'].includes(r.status)).length,
+}))
 
-const detail = ref<any>(null)
+const detail = shallowRef<any>(null)
 const detailRows = ref<AnyItem[]>([])
 const detailMovieSelection = ref<string[]>([])
 const detailDialog = ref<HTMLDialogElement | null>(null)
@@ -48,6 +90,7 @@ const settings = ref<any>(null)
 const settingsDraft = ref<any>(null)
 const settingsRevision = ref('')
 const scans = ref<any[]>([])
+const activeScans = computed(() => scans.value.filter(task => ['QUEUED', 'RUNNING', 'PAUSED'].includes(task.state)))
 const validation = ref<any>(null)
 const suspects = ref<any>(null)
 const cleanupInfo = ref<any>(null)
@@ -71,7 +114,8 @@ const labels: Record<string, string> = {
   owned: '已拥有', missing: '缺失', unverified: '待核实', future: '未到日期', unknown_date: '日期未知',
   eligible: '已到日期', READY: '可创建', CREATED: '已创建', SKIPPED_EXISTING: '已存在',
   QUEUED: '排队中', RUNNING: '处理中', PAUSED: '已暂停', CANCELLED: '已取消',
-  CREATED_OK: '已创建',
+  CREATED_OK: '已创建', SUCCEEDED: '已完成', FAILED: '失败', UNKNOWN: '结果待核对', NOT_SENT: '尚未提交',
+  CONFLICT_EXISTING_RANGE: '已有订阅范围不同', CONFLICT_EXISTING_MODE: '已有订阅模式不同',
 }
 
 function showToast(message: string, type: 'success' | 'info' | 'warning' | 'error' = 'success') {
@@ -89,145 +133,113 @@ function errorText(e: any) {
 }
 
 async function guard(fn: () => Promise<void>, silent = false) {
-  if (!silent) loading.value = true
+  if (!silent) activityCount.value += 1
   error.value = ''
   try { await fn() } catch (e: any) {
     error.value = errorText(e)
     showToast(error.value, 'error')
-  } finally {
-    if (!silent) loading.value = false
+  } finally { if (!silent) activityCount.value -= 1 }
+}
+
+async function cardAction(key: string, fn: () => Promise<void>) {
+  if (busyKeys.value.has(key)) return
+  busyKeys.value = new Set([...busyKeys.value, key])
+  try { await guard(fn, true) }
+  finally { const next = new Set(busyKeys.value); next.delete(key); busyKeys.value = next }
+}
+function isBusy(key: string) { return busyKeys.value.has(key) }
+
+function requireCurrentCatalog() {
+  if (!disposed && mutationsReady.value) return true
+  showToast('请先成功读取当前报告，再执行订阅或忽略', 'info')
+  return false
+}
+
+function applyCatalog(result: any, authoritative = true) {
+  if (disposed) return
+  catalog.value = markRaw(result)
+  catalogItems.value = markRaw(result?.items || [])
+  if (authoritative) catalogFetched.value = true
+  const valid = new Set(displayItems.value.map(item => item.key))
+  selectedKeys.value = selectedKeys.value.filter(key => valid.has(key))
+  if (detail.value?.card) {
+    const old = detail.value
+    const candidates = prepareCatalog(catalogItems.value, old.card.isMovieUnit ? 'movie' : 'all', Boolean(old.card.isTvGroup))
+    const updated = candidates.find(item => item.key === old.card.key)
+    if (updated) detail.value = { ...old, card: updated }
   }
 }
 
-async function refreshCatalog(silent = false) {
-  if (!silent) loading.value = true
+function scheduleCoverageRefresh() {
+  if (coverageTimer) clearTimeout(coverageTimer)
+  const coverage = catalog.value?.coverage
+  if (!coverage?.refresh_pending || coverageRefreshAttempts >= 5 || disposed) return
+  coverageRefreshAttempts += 1
+  coverageTimer = setTimeout(() => { coverageTimer = null; void refreshCatalog(true) }, 3000)
+}
+
+async function readCatalog(silent: boolean): Promise<void> {
+  if (disposed) return
+  catalogRefreshing.value = true
+  catalogError.value = ''
+  const started = performance.now()
   try {
-    const result = await request('get', 'reports/catalog')
-    catalog.value = result
-    catalogItems.value = result?.items || []
-    const valid = new Set(displayItems.value.map(item => item.key))
-    selectedKeys.value = selectedKeys.value.filter(key => valid.has(key))
-  } finally {
-    if (!silent) loading.value = false
-  }
+    const result = await request('get', 'reports/catalog', undefined, undefined, 12000)
+    if (disposed) return
+    applyCatalog(result)
+    console.info('[MediaGaps] catalog', { elapsed_ms: Math.round(performance.now() - started), items: result?.items?.length || 0, source: result?.cache?.source || 'server' })
+    scheduleCoverageRefresh()
+    if (previewTimer) clearTimeout(previewTimer)
+    previewTimer = setTimeout(() => { if (!disposed) void writeCatalogPreview(storageScope.preview, result) }, 250)
+  } catch (e: any) {
+    if (disposed) return
+    catalogError.value = errorText(e)
+    if (!silent) showToast(catalogError.value, 'warning')
+  } finally { if (!disposed) catalogRefreshing.value = false }
+}
+const catalogReads = createRefreshCoordinator(readCatalog, () => disposed)
+function refreshCatalog(silent = false, afterCurrent = false): Promise<void> {
+  if (!silent) coverageRefreshAttempts = 0
+  return catalogReads.refresh(silent, afterCurrent)
 }
 
-function matchesSearch(item: AnyItem) {
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return true
-  const values = [item.title, item.media_id, item.year, item.season]
-  for (const movie of item.movies || []) values.push(movie.title, movie.media_id, movie.year)
-  for (const season of item.seasons || []) values.push(season.title, season.year)
-  return values.some(value => value !== null && value !== undefined && String(value).toLowerCase().includes(q))
-}
-
-function statusCounts(items: AnyItem[]) {
-  return {
-    actionable: items.filter(item => (item.actionable_targets || []).length > 0).length,
-    all_gaps: items.filter(item => (item.summary?.missing || 0) + (item.summary?.unverified || 0) > 0).length,
-    covered: items.filter(item => item.covered || (item.subscription_ids || []).length > 0).length,
-    unverified: items.filter(item => (item.summary?.unverified || 0) > 0).length,
-    owned: items.filter(item => (item.summary?.expected || 0) > 0 && item.summary?.owned === item.summary?.expected).length,
-    all: items.length,
-  }
-}
-
-function matchesStatus(item: AnyItem, status: string) {
-  switch (status) {
-    case 'actionable': return (item.actionable_targets || []).length > 0
-    case 'all_gaps': return (item.summary?.missing || 0) + (item.summary?.unverified || 0) > 0
-    case 'covered': return Boolean(item.covered || (item.subscription_ids || []).length)
-    case 'unverified': return (item.summary?.unverified || 0) > 0
-    case 'owned': return (item.summary?.expected || 0) > 0 && item.summary?.owned === item.summary?.expected
-    default: return true
-  }
-}
-
-const visibleBaseItems = computed(() =>
-  catalogItems.value.filter(item => !item.ignored && !item.historical)
-)
-const searchedTypeItems = computed(() =>
-  visibleBaseItems.value
-    .filter(matchesSearch)
-    .filter(item => typeFilter.value === 'all' || item.media_type === typeFilter.value)
-)
-const counts = computed<Record<string, number>>(() => statusCounts(searchedTypeItems.value))
-const filteredItems = computed(() =>
-  searchedTypeItems.value.filter(item => matchesStatus(item, statusFilter.value))
-)
-
-function completionOf(item: AnyItem) {
-  const value = item.summary?.completion
-  return typeof value === 'number' ? value : -1
-}
-
-function missingCount(item: AnyItem) {
-  return (item.summary?.missing || 0) + (item.summary?.unverified || 0)
-}
-
-function aggregate(item: AnyItem): AnyItem {
-  const seasons = item.seasons || []
-  const result: AnyItem = { ...item, seasons, isTvGroup: true }
-  const sum: Record<string, any> = { expected: 0, owned: 0, missing: 0, unverified: 0, actionable: 0, covered: 0, future: 0, unknown_date: 0, completion: null }
-  let completed = 0
-  let expected = 0
-  const targets: any[] = []
-  const subscriptionIds = new Set<number>()
-  for (const season of seasons) {
-    for (const key of Object.keys(sum)) {
-      if (key === 'completion') continue
-      sum[key] += season.summary?.[key] || 0
-    }
-    if (season.summary?.completion != null) { completed += season.summary.completion * (season.summary.expected || 0); expected += season.summary.expected || 0 }
-    targets.push(...(season.actionable_targets || []))
-    for (const id of season.subscription_ids || []) subscriptionIds.add(id)
-  }
-  sum.completion = expected ? completed / expected : null
-  result.summary = sum
-  result.actionable_targets = uniqueTargets(targets)
-  result.subscription_ids = Array.from(subscriptionIds)
-  result.missing_episodes = seasons.flatMap((season: AnyItem) => season.missing_episodes || [])
-  result.unverified_episodes = seasons.flatMap((season: AnyItem) => season.unverified_episodes || [])
-  result.covered = result.actionable_targets.length === 0 && seasons.some((season: any) => season.covered || (season.subscription_ids || []).length > 0)
-  return result
-}
-
-const displayItems = computed<AnyItem[]>(() => {
-  const base = filteredItems.value
-  let result: AnyItem[]
-  if (!groupTvSeasons.value) {
-    result = [...base]
-  } else {
-    const out: AnyItem[] = []
-    const tvGroups = new Map<string, AnyItem[]>()
-    for (const item of base) {
-      if (item.media_type !== 'tv') { out.push(item); continue }
-      const key = `tvgroup:${item.media_source}:${item.media_id}`
-      const list = tvGroups.get(key) || []
-      list.push(item)
-      tvGroups.set(key, list)
-    }
-    for (const seasons of tvGroups.values()) {
-      if (seasons.length === 1) { out.push(seasons[0]); continue }
-      out.push(aggregate({ ...seasons[0], key: `tvgroup:${seasons[0].media_source}:${seasons[0].media_id}`, isTvGroup: true, seasons }))
-    }
-    result = out
-  }
-  return result.sort((a, b) => {
-    if (sortBy.value === 'missing_desc') return missingCount(b) - missingCount(a)
-    if (sortBy.value === 'completion_asc') return completionOf(a) - completionOf(b)
-    if (sortBy.value === 'year_desc') return (Number(b.year) || 0) - (Number(a.year) || 0)
-    return String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN')
-  })
-})
-
-const selectedCards = computed(() => displayItems.value.filter(item => selectedKeys.value.includes(item.key)))
+const preparedItems = computed(() => prepareCatalog(catalogItems.value, typeFilter.value, groupTvSeasons.value))
+const catalogQuery = computed(() => queryCatalog(preparedItems.value, preferences))
+const counts = computed(() => catalogQuery.value.counts)
+const displayItems = computed(() => catalogQuery.value.items)
+const selectedKeySet = computed(() => new Set(selectedKeys.value))
+const selectedCards = computed(() => displayItems.value.filter(item => selectedKeySet.value.has(item.key)))
+const selectedFillTargets = computed(() => collectTargets(selectedCards.value))
+const selectedUpgradeTargets = computed(() => collectTargets(selectedCards.value, true))
 const renderedItems = computed(() => displayItems.value.slice(0, renderLimit.value))
-
-watch([searchQuery, statusFilter, typeFilter, sortBy, groupTvSeasons, viewMode], () => {
-  renderLimit.value = 120
-  lastSelectIndex.value = null
+const activeFilterCount = computed(() => [gapFilter.value !== 'all', subscriptionFilter.value !== 'all', seasonGapFilter.value !== 'all',
+  numberOrNull(yearMin.value) !== null, numberOrNull(yearMax.value) !== null,
+  numberOrNull(completionMin.value) !== null, numberOrNull(completionMax.value) !== null,
+  numberOrNull(missingMin.value) !== null].filter(Boolean).length)
+const rangeError = computed(() => {
+  const p = normalizePreferences(preferences)
+  if (p.yearMin !== null && p.yearMax !== null && p.yearMin > p.yearMax) return '开始年份不能晚于结束年份'
+  if (p.completionMin !== null && p.completionMax !== null && p.completionMin > p.completionMax) return '完整率下限不能大于上限'
+  return ''
 })
+const coverageHint = computed(() => {
+  const c = catalog.value?.coverage
+  if (c?.status === 'pending') return '正在后台读取订阅状态，缺口目录已可浏览。'
+  if (c?.status === 'stale') return '当前显示上次订阅状态，后台更新完成后会刷新。'
+  if (c?.status === 'error') return '订阅状态暂时读取失败，保留上次结果；新建时仍会检查现有订阅。'
+  return ''
+})
+
+function clearFilters() {
+  Object.assign(preferences, { ...DEFAULT_PREFERENCES, statusFilter: 'all', groupTvSeasons: groupTvSeasons.value,
+    viewMode: viewMode.value, sortBy: sortBy.value, sortDirection: sortDirection.value })
+}
+
+watch(preferences, () => {
+  renderLimit.value = 48
+  lastSelectIndex.value = null
+  try { localStorage.setItem(preferenceKey, JSON.stringify(normalizePreferences(preferences))) } catch {}
+}, { deep: true })
 
 function toggleSelected(key: string, value?: boolean) {
   const has = selectedKeys.value.includes(key)
@@ -236,7 +248,7 @@ function toggleSelected(key: string, value?: boolean) {
   if (!next && has) selectedKeys.value = selectedKeys.value.filter(item => item !== key)
 }
 
-function isSelected(item: AnyItem) { return selectedKeys.value.includes(item.key) }
+function isSelected(item: AnyItem) { return selectedKeySet.value.has(item.key) }
 
 function toggleSelect(item: AnyItem, index: number, event: MouseEvent) {
   const desired = !isSelected(item)
@@ -294,13 +306,13 @@ function episodeRanges(values: number[]) {
 
 function missingText(item: AnyItem) {
   if (item.isTvGroup) {
-    const parts = (item.seasons || []).map((season: AnyItem) => {
+    const parts = (item.seasons || []).filter((season: AnyItem) => (season.summary?.missing || 0) + (season.summary?.unverified || 0) > 0).slice(0, 4).map((season: AnyItem) => {
       const bits = []
       if (season.summary?.missing) bits.push(`缺${season.summary.missing}`)
       if (season.summary?.unverified) bits.push(`待核实${season.summary.unverified}`)
       return `S${String(season.season ?? 0).padStart(2, '0')} ${bits.join('/')}`
     })
-    return `${item.seasons?.length || 0} 季有缺口：${parts.join(' · ')}`
+    return parts.length ? `${parts.join(' · ')}${item.seasons?.length > 4 ? ' · 更多见详情' : ''}` : `${item.seasons?.length || 0} 季，暂无合格缺口`
   }
   if (item.media_type === 'tv') {
     const missing = item.missing_episodes || []
@@ -311,7 +323,8 @@ function missingText(item: AnyItem) {
     if (unverified.length) parts.push(`待核实 ${unverified.length} 集：${episodeRanges(unverified)}`)
     return parts.join(' · ')
   }
-  const missing = (item.movies || []).filter((movie: any) => movie.inventory_state !== 'owned' && !movie.ignored)
+  if (item.isMovieUnit) return `${labels[item.inventory_state] || item.inventory_state}${item.collection_title ? ' · ' + item.collection_title : ''}`
+  const missing = (item.movies || []).filter((movie: any) => movie.inventory_state !== 'owned' && !movie.ignored && movie.eligibility === 'eligible')
   if (!missing.length) return `已拥有 ${item.summary?.owned || 0} / 应有 ${item.summary?.expected || 0}`
   const names = missing.slice(0, 3).map((movie: any) => `《${movie.title}》${movie.year ? `(${movie.year})` : ''}`)
   return `缺：${names.join('、')}${missing.length > 3 ? ` 等 ${missing.length} 部` : ''}`
@@ -319,7 +332,7 @@ function missingText(item: AnyItem) {
 
 function seasonTags(item: AnyItem) {
   if (!item.isTvGroup) return []
-  return (item.seasons || []).map((season: AnyItem) => ({
+  return (item.seasons || []).slice(0, 8).map((season: AnyItem) => ({
     key: season.key,
     label: `S${String(season.season ?? 0).padStart(2, '0')}`,
     missing: season.summary?.missing || 0,
@@ -327,73 +340,12 @@ function seasonTags(item: AnyItem) {
   }))
 }
 
-function targetFromItem(item: AnyItem, season?: number | null) {
-  return {
-    key: item.key,
-    media_source: item.media_source || 'themoviedb',
-    media_type: item.media_type || 'movie',
-    media_id: String(item.media_id),
-    title: item.title || '',
-    year: item.year ?? null,
-    season: item.media_type === 'tv' ? (season ?? item.season ?? null) : null,
-  }
-}
-
-function targetFromMovie(movie: AnyItem) {
-  return {
-    key: movie.key,
-    media_source: movie.media_source || 'themoviedb',
-    media_type: 'movie',
-    media_id: String(movie.media_id),
-    title: movie.title || '',
-    year: movie.year ?? null,
-    season: null,
-  }
-}
-
-function uniqueTargets(targets: any[]) {
-  const seen = new Set<string>()
-  const out: any[] = []
-  for (const target of targets || []) {
-    if (!target?.media_id) continue
-    const key = `${target.media_source || 'themoviedb'}:${target.media_type}:${target.media_id}:${target.season ?? ''}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push(target)
-  }
-  return out
-}
-
-function collectTargets(cards: AnyItem[], upgrade = false) {
-  const out: any[] = []
-  for (const card of cards) {
-    if (card.isTvGroup) {
-      for (const season of card.seasons || []) {
-        if (!upgrade && (season.actionable_targets || []).length) out.push(...season.actionable_targets)
-        else out.push(targetFromItem(season, season.season ?? null))
-      }
-      continue
-    }
-    if (card.media_type === 'tv') {
-      if (!upgrade && (card.actionable_targets || []).length) out.push(...card.actionable_targets)
-      else out.push(targetFromItem(card, card.season ?? null))
-      continue
-    }
-    if (!upgrade && (card.actionable_targets || []).length) {
-      out.push(...card.actionable_targets)
-    } else {
-      const movies = card.movies || []
-      const selected = upgrade ? movies : movies.filter((movie: any) => movie.inventory_state !== 'owned' && !movie.ignored)
-      out.push(...selected.map(targetFromMovie))
-    }
-  }
-  return uniqueTargets(out)
-}
-
 function ignoreItemsForCards(cards: AnyItem[]) {
   const items: any[] = []
   for (const card of cards) {
-    if (card.isTvGroup) {
+    if (card.isMovieUnit) {
+      items.push({ kind: 'unit', target: card.key, reason: '忽略电影' })
+    } else if (card.isTvGroup) {
       for (const season of card.seasons || []) items.push({ kind: 'season', target: season.key, reason: '批量忽略' })
     } else if (card.media_type === 'tv') {
       items.push({ kind: 'season', target: card.key, reason: '忽略本季' })
@@ -404,21 +356,62 @@ function ignoreItemsForCards(cards: AnyItem[]) {
   return items
 }
 
-async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgrade' = 'fill_gap') {
+function requestKey() {
+  return globalThis.crypto?.randomUUID?.() || `mg-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgrade' = 'fill_gap', force = false) {
+  if (batchProgress.value) { showToast('上一批操作仍在处理，请等待结果', 'info'); return null }
+  if (!requireCurrentCatalog()) return null
   const unique = uniqueTargets(targets)
-  if (!unique.length) { showToast('没有可订阅的目标', 'info'); return null }
-  const result = await request('post', 'quick-subscribe', { intent, targets: unique })
-  const created = result?.created || 0
-  const skipped = result?.skipped || 0
-  const failed = result?.failed || 0
-  const message = `补缺完成：创建 ${created}，已存在 ${skipped}${failed ? `，失败 ${failed}` : ''}`
-  showToast(message, failed ? 'warning' : 'success')
-  await refreshCatalog(true)
-  return result
+  if (!unique.length) { showToast(intent === 'upgrade' ? '所选项目没有已拥有的洗版目标' : '没有可补缺的目标', 'info'); return null }
+  const chunks = chunkTargets(unique, 20)
+  const outcomes: AnyItem[] = []
+  lastIntent.value = intent
+  resultLimit.value = 50
+  operationResults.value = []
+  batchProgress.value = { done: 0, total: unique.length }
+  let stop = false
+  try {
+    for (const chunk of chunks) {
+      if (stop || disposed) {
+        outcomes.push(...chunk.map(target => ({ originalTarget: target, status: 'NOT_SENT', message: '前一批结果待核对，此项尚未提交' })))
+        continue
+      }
+      const key = requestKey()
+      try {
+        const payload = force ? { intent, targets: chunk, force: true } : { intent, targets: chunk }
+        const result = await request('post', 'quick-subscribe', payload, key, 120000)
+        const rows = result?.items || []
+        for (const target of chunk) {
+          const row = rows.find((r: AnyItem) => String(r.target?.media_id) === String(target.media_id)
+            && (!r.target?.media_type || r.target.media_type === target.media_type)
+            && (r.target?.season ?? null) === (target.season ?? null)
+            && (r.target?.media_source || 'themoviedb') === (target.media_source || 'themoviedb'))
+          outcomes.push(row ? { ...row, originalTarget: target } : { originalTarget: target, status: 'UNKNOWN', message: '未收到此目标的明确结果，请在 MP 中核对' })
+        }
+        stop = outcomes.some(row => row.status === 'UNKNOWN')
+      } catch (e: any) {
+        const definitelyRejected = (e.status >= 400 && e.status < 500) || ['CAPABILITY_UNAVAILABLE', 'PLUGIN_DISABLED', 'REPORT_REQUIRED', 'INVALID_REQUEST'].includes(e.code)
+        const status = definitelyRejected ? 'FAILED' : 'UNKNOWN'
+        outcomes.push(...chunk.map(target => ({ originalTarget: target, status, message: errorText(e), request_key: key })))
+        stop = true
+      }
+      operationResults.value = [...outcomes]
+      batchProgress.value = { done: outcomes.length, total: unique.length }
+    }
+    operationResults.value = outcomes
+    const created = outcomes.filter(r => r.status === 'CREATED').length
+    const skipped = outcomes.filter(r => r.status === 'SKIPPED_EXISTING').length
+    const failed = outcomes.length - created - skipped
+    showToast(`${intent === 'upgrade' ? '洗版' : '补缺'}：创建 ${created}，已存在 ${skipped}${failed ? `，需处理 ${failed}` : ''}`, failed ? 'warning' : 'success')
+    await refreshCatalog(true, true)
+    return { created, skipped, failed, items: outcomes }
+  } finally { batchProgress.value = null }
 }
 
 async function quickCard(card: AnyItem, intent: 'fill_gap' | 'upgrade' = 'fill_gap') {
-  await guard(async () => { await quickSubscribeTargets(collectTargets([card], intent === 'upgrade'), intent) })
+  await cardAction(card.key, async () => { await quickSubscribeTargets(collectTargets([card], intent === 'upgrade'), intent) })
 }
 
 async function batchQuick(intent: 'fill_gap' | 'upgrade') {
@@ -426,31 +419,62 @@ async function batchQuick(intent: 'fill_gap' | 'upgrade') {
   if (!cards.length) return
   await guard(async () => {
     const result = await quickSubscribeTargets(collectTargets(cards, intent === 'upgrade'), intent)
-    if (result) clearSelection()
+    if (!result) return
+    const failed = new Set(result.items.filter(r => !['CREATED', 'SKIPPED_EXISTING'].includes(r.status)).map(r => targetKey(r.originalTarget)))
+    selectedKeys.value = cards.filter(card => collectTargets([card], intent === 'upgrade').some(target => failed.has(targetKey(target)))).map(card => card.key)
   })
+}
+
+async function retryFailedTargets() {
+  const targets = [...retryableTargets.value]
+  await guard(async () => { await quickSubscribeTargets(targets, lastIntent.value, true) })
+}
+
+async function ignoreCards(cards: AnyItem[]) {
+  if (!requireCurrentCatalog()) return
+  let added = 0
+  try {
+    for (const items of chunkTargets(ignoreItemsForCards(cards), 100)) {
+      const result = await request('post', 'ignore-rules/batch', { items })
+      added += result?.added || 0
+    }
+    showToast(`已忽略 ${added} 项`, 'success')
+  } catch (e: any) {
+    throw new Error(`已完成忽略 ${added} 项；后续项目未完成：${errorText(e)}`)
+  } finally { await refreshCatalog(true, true) }
 }
 
 async function batchIgnore() {
   const cards = selectedCards.value
   if (!cards.length) return
-  await guard(async () => {
-    const result = await request('post', 'ignore-rules/batch', { items: ignoreItemsForCards(cards) })
-    showToast(`已忽略 ${result?.added || 0} 项`, 'success')
-    clearSelection()
-    await refreshCatalog(true)
-  })
+  await guard(async () => { await ignoreCards(cards); clearSelection() })
 }
 
 async function ignoreCard(card: AnyItem) {
-  await guard(async () => {
-    const result = await request('post', 'ignore-rules/batch', { items: ignoreItemsForCards([card]) })
-    showToast(`已忽略 ${result?.added || 0} 项`, 'success')
-    await refreshCatalog(true)
-  })
+  await cardAction(card.key, async () => { await ignoreCards([card]) })
 }
 
 function firstSeason(card: AnyItem) {
-  return card.isTvGroup ? (card.seasons?.[0] || card) : card
+  if (!card.isTvGroup) return card
+  const seasons = card.seasons || []
+  return (
+    seasons.find((s: AnyItem) => (s.actionable_targets || []).length > 0) ||
+    seasons.find((s: AnyItem) => (s.summary?.missing || 0) + (s.summary?.unverified || 0) > 0) ||
+    seasons[0] ||
+    card
+  )
+}
+
+function singleTargetMovie(card: AnyItem): AnyItem | null {
+  if (card.media_type !== 'movie' || card.isMovieUnit) return null
+  const movies = card.movies || []
+  const actionableIds = new Set((card.actionable_targets || []).map((t: AnyItem) => String(t.media_id)))
+  const actionableMovies = movies.filter((m: AnyItem) => actionableIds.has(String(m.media_id)))
+  if (actionableMovies.length === 1) return singleMovieCard(actionableMovies[0])
+  const missingMovies = movies.filter((m: AnyItem) => m.inventory_state !== 'owned' && !m.ignored && m.eligibility === 'eligible')
+  if (missingMovies.length === 1) return singleMovieCard(missingMovies[0])
+  if (movies.length === 1) return singleMovieCard(movies[0])
+  return null
 }
 
 function nativeMedia(card: AnyItem) {
@@ -479,6 +503,11 @@ function resourceMedia(card: AnyItem) {
 }
 
 async function openMpSearch(card: AnyItem) {
+  if (card.media_type === 'movie' && !card.isMovieUnit) {
+    const single = singleTargetMovie(card)
+    if (single) { card = single }
+    else { await openDetail(card); showToast('请在合集详情中选择要搜索的电影', 'info'); return }
+  }
   const item = firstSeason(card)
   const media = resourceMedia(card)
   try {
@@ -498,14 +527,33 @@ async function openMpSearch(card: AnyItem) {
 }
 
 async function openNativeSubscribe(card: AnyItem) {
-  const media = nativeMedia(card)
-  if (nativeSubscribeFn) {
-    try {
-      const result = await nativeSubscribeFn(media)
-      if (result?.success) { showToast('已打开 MoviePilot 原生订阅', 'success'); return }
-    } catch {}
+  if (!requireCurrentCatalog()) return
+  if (card.media_type === 'movie' && !card.isMovieUnit) {
+    const single = singleTargetMovie(card)
+    if (single) { card = single }
+    else {
+      await openDetail(card)
+      showToast('请在合集详情中选择要订阅的电影', 'info')
+      return
+    }
   }
-  await guard(async () => { await quickSubscribeTargets(collectTargets([card]), 'fill_gap') })
+  await cardAction(card.key, async () => {
+    const media = nativeMedia(card)
+    if (nativeSubscribeFn) {
+      try {
+        const result = await nativeSubscribeFn(media)
+        if (result?.success) { showToast('已打开 MoviePilot 原生订阅', 'success'); return }
+        if (result?.cancelled || ['CANCELLED', 'PERMISSION_DENIED', 'HOST_DISPOSED'].includes(result?.code)) {
+          if (result?.message) showToast(result.message, 'info')
+          return
+        }
+      } catch (e: any) {
+        if (['CANCELLED', 'PERMISSION_DENIED', 'HOST_DISPOSED'].includes(e?.code)) return
+      }
+    }
+    const targets = card.isMovieUnit ? [targetFromMovie(card)] : collectTargets([card])
+    await quickSubscribeTargets(targets, 'fill_gap')
+  })
 }
 
 async function openMpDetail(card: AnyItem) {
@@ -524,14 +572,15 @@ async function openMpDetail(card: AnyItem) {
 }
 
 async function manageSubscription(card: AnyItem, action: 'edit' | 'search' = 'edit') {
+  if (!requireCurrentCatalog()) return
   const subscriptionId = (card.subscription_ids || [])[0]
   if (!subscriptionId) { showToast('没有找到对应订阅', 'info'); return }
   if (!subscriptionManagerFn) { showToast('宿主未提供订阅管理能力', 'warning'); return }
   try {
-    const result = await subscriptionManagerFn({ action, subscriptionId: Number(subscriptionId), onChanged: () => refreshCatalog(true) })
+    const result = await subscriptionManagerFn({ action, subscriptionId: Number(subscriptionId), onChanged: () => refreshCatalog(true, true) })
     if (result?.success) showToast(action === 'search' ? '已触发订阅搜索' : '已打开订阅管理', 'success')
     else showToast(result?.message || '订阅操作未完成', 'warning')
-    await refreshCatalog(true)
+    await refreshCatalog(true, true)
   } catch (e: any) {
     showToast(errorText(e), 'error')
   }
@@ -591,8 +640,9 @@ function detailMovieTargets(upgrade = false) {
   const card = detail.value?.card
   const movies = card?.movies || []
   const selected = movies.filter((movie: any) => detailMovieSelection.value.includes(movie.key))
-  const filtered = upgrade ? selected : selected.filter((movie: any) => movie.inventory_state !== 'owned' && !movie.ignored)
-  return filtered.map(targetFromMovie)
+  const keys = new Set(selected.map((movie: AnyItem) => String(movie.media_id)))
+  if (!upgrade) return (card?.actionable_targets || []).filter((target: AnyItem) => keys.has(String(target.media_id)))
+  return selected.filter((movie: AnyItem) => movie.inventory_state === 'owned' && !movie.ignored).map(targetFromMovie)
 }
 
 async function detailBatchSubscribe(upgrade = false) {
@@ -614,12 +664,45 @@ function detailTarget() {
 }
 
 function taskPhase(task: any) {
-  return task?.phase || task?.state || ''
+  const phases: Record<string, string> = { discover: '准备读取', libraries: '读取媒体库', inventory: '读取库存',
+    identity_queue: '准备身份核对', identity: '核对作品身份', index: '整理作品索引', metadata: '补全媒体信息',
+    rebuild_index: '更新库存索引', rebuild_groups: '重算缺口', publish: '生成报告', changed: '读取变更',
+    recheck_server: '核对服务器', recheck_access: '核对读取范围', recheck_libraries: '核对媒体库',
+    recheck_inventory: '复查库存', recheck_between: '准备第二遍复查', recheck_final_server: '核验服务器',
+    recheck_final_access: '核验读取范围', recheck_final_libraries: '核验媒体库', done: '已完成' }
+  return phases[task?.phase] || task?.phase || labels[task?.state] || ''
+}
+
+function taskProgress(task: any) {
+  if (task.phase === 'metadata') return `已完成 ${task.metadata_done || 0}，待处理 ${task.metadata_pending ?? (task.metadata_queue || []).length}`
+  if (task.total != null) return `当前库 ${task.offset || 0} / ${task.total}`
+  if (task.phase === 'identity') return `已核对 ${task.identity_done || 0} 个目标`
+  return task.pass_number ? `第 ${task.pass_number} 遍` : ''
+}
+
+function scheduleScanPoll() {
+  if (scanTimer) clearTimeout(scanTimer)
+  if (disposed || scanPollErrors >= 3 || !scans.value.some(task => ['QUEUED', 'RUNNING'].includes(task.state))) return
+  const delay = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 30000 : 10000
+  scanTimer = setTimeout(async () => {
+    scanTimer = null
+    try { await loadScans() }
+    catch { scanPollErrors += 1; scheduleScanPoll() }
+  }, delay)
 }
 
 async function loadScans() {
-  const result = await request('get', 'scans')
+  const wasActive = scans.value.some(task => ['QUEUED', 'RUNNING'].includes(task.state))
+  const previousGenerations = new Set(scans.value.map(task => `${task.id}:${task.state}`))
+  const result = await request('get', 'scans', undefined, undefined, 12000)
+  if (disposed) return
   scans.value = Array.isArray(result) ? result : []
+  scanPollErrors = 0
+  const becameComplete = scans.value.some(task => !['QUEUED', 'RUNNING', 'PAUSED'].includes(task.state) && !previousGenerations.has(`${task.id}:${task.state}`))
+  if (wasActive && becameComplete) void refreshCatalog(true, true)
+  // Only poll catalog during an active scan when no report exists at all yet (first-ever baseline).
+  else if (scans.value.some(task => ['QUEUED', 'RUNNING'].includes(task.state)) && !catalog.value?.report) void refreshCatalog(true)
+  scheduleScanPoll()
 }
 
 async function loadSettings() {
@@ -635,13 +718,15 @@ async function saveSettings() {
     settingsDraft.value = { ...(result?.config || {}) }
     settingsRevision.value = result?.revision || ''
     showToast('设置已保存并重新加载', 'success')
-    await refreshCatalog(true)
+    await refreshCatalog(true, true)
   })
 }
 
 async function startScan(kind: string) {
   await guard(async () => {
-    await request('post', 'scans', { kind })
+    const task = await request('post', 'scans', { kind })
+    if (disposed) return
+    if (task?.id) scans.value = [task, ...scans.value.filter(existing => existing.id !== task.id)]
     showToast('扫描已排队', 'success')
     await loadScans()
   })
@@ -677,11 +762,12 @@ async function exportDiagnostics() {
 }
 
 async function cleanup() {
-  if (!confirm('只删除当前和上一份成功报告之外的旧报告代与可再生数据，保留用户规则、待办、订阅记录和活动任务。继续？')) return
+  const keep = Math.min(10, Math.max(2, Number(settingsDraft.value?.keep_generations) || 5))
+  if (!confirm(`只删除最近 ${keep} 份成功报告之外的旧报告代与可再生数据，保留用户规则、待办、订阅记录和活动任务。继续？`)) return
   await guard(async () => {
-    cleanupInfo.value = await request('post', 'cache/cleanup', { keep_generations: 2 })
-    showToast('清理完成', 'success')
-    await refreshCatalog(true)
+    cleanupInfo.value = await request('post', 'cache/cleanup', { keep_generations: keep })
+    showToast(`清理完成（已保留最近 ${keep} 份报告）`, 'success')
+    await refreshCatalog(true, true)
   })
 }
 
@@ -699,7 +785,7 @@ async function restoreRule(rule: any) {
     await request('delete', `ignore-rules/${encodeURIComponent(rule.id)}`)
     showToast('已恢复', 'success')
     await loadRules()
-    await refreshCatalog(true)
+    await refreshCatalog(true, true)
   })
 }
 
@@ -714,7 +800,7 @@ async function batchRestore() {
     await Promise.all(selected.map(rule => request('delete', `ignore-rules/${encodeURIComponent(rule.id)}`)))
     showToast(`已恢复 ${selected.length} 条规则`, 'success')
     await loadRules()
-    await refreshCatalog(true)
+    await refreshCatalog(true, true)
   })
 }
 
@@ -732,23 +818,45 @@ function switchTab(next: 'gaps' | 'ignore' | 'settings') {
   if (next === 'settings') guard(async () => { await loadScans(); await loadSettings() }, true)
 }
 
-function onUnmountedCleanup() { if (toastTimer) clearTimeout(toastTimer) }
+function updateTheme(snapshot?: any) {
+  const supplied = snapshot?.theme
+  const explicit = typeof supplied === 'string' ? supplied : typeof supplied?.dark === 'boolean' ? (supplied.dark ? 'dark' : 'light') : null
+  if (explicit === 'dark' || explicit === 'light') { theme.value = explicit; return }
+  const hostDark = pageElement.value?.closest('.v-theme--dark')
+  const hostLight = pageElement.value?.closest('.v-theme--light')
+  theme.value = hostDark ? 'dark' : hostLight ? 'light' : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
 
-onMounted(() => { guard(refreshCatalog) })
-onUnmounted(onUnmountedCleanup)
+onMounted(() => {
+  updateTheme()
+  try { themeCleanup = sdk?.environment?.subscribe?.(updateTheme) } catch {}
+  themeObserver = new MutationObserver(() => updateTheme())
+  let ancestor = pageElement.value?.parentElement
+  while (ancestor) { themeObserver.observe(ancestor, { attributes: true, attributeFilter: ['class'] }); ancestor = ancestor.parentElement }
+  void readCatalogPreview(storageScope.preview).then(preview => { if (preview && !catalogFetched.value && !disposed) applyCatalog(preview, false) })
+  void refreshCatalog()
+  void loadScans().catch(() => { /* Report loading remains independent of task status. */ })
+})
+onUnmounted(() => {
+  disposed = true
+  for (const timer of [toastTimer, coverageTimer, scanTimer, previewTimer]) if (timer) clearTimeout(timer)
+  themeCleanup?.()
+  themeObserver?.disconnect()
+})
 </script>
 
 <template>
-  <main class="mg-page">
+  <main ref="pageElement" class="mg-page" :data-theme="theme">
     <header class="mg-header">
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.4.0</small></h1>
+        <h1>MediaGaps <small>0.4.1</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
-        <button :disabled="loading" @click="refreshCatalog()">刷新报告</button>
-        <button :disabled="loading" @click="startScan('target_refresh')">刷新缺口</button>
+        <button :disabled="catalogRefreshing" @click="refreshCatalog()">{{ catalogRefreshing ? '正在更新…' : '刷新报告' }}</button>
+        <button v-if="catalogFetched && !catalog?.report" :disabled="loading" class="mg-primary" @click="startScan('baseline')">首次扫描</button>
+        <button v-else :disabled="loading || !catalogFetched" @click="startScan('target_refresh')">刷新缺口</button>
       </div>
     </header>
 
@@ -760,6 +868,16 @@ onUnmounted(onUnmountedCleanup)
 
     <p v-if="error" class="mg-error" role="alert">{{ error }}</p>
     <div v-if="toast" class="mg-toast" :class="'mg-toast-'+toast.type">{{ toast.message }}</div>
+
+    <div v-if="catalogPreview || catalogError || coverageHint || catalogRefreshing" class="mg-read-status" role="status" aria-live="polite">
+      <span v-if="catalogPreview">正在显示上次目录的前 {{ catalogItems.length }} 项预览，完整目录读取成功后才能选择和操作。</span>
+      <span v-else-if="catalogRefreshing">{{ catalogFetched ? '正在后台更新目录，已有结果可继续浏览。' : '正在读取已有报告，首次扫描无需在这里等待完成。' }}</span>
+      <span v-if="catalogError" class="mg-read-error">{{ catalogError }}</span>
+      <span v-else-if="coverageHint">{{ coverageHint }}</span>
+      <button v-if="catalogError" class="mg-small" :disabled="catalogRefreshing" @click="refreshCatalog()">重新读取</button>
+    </div>
+
+    <div v-if="activeScans.length && tab==='gaps'" class="mg-read-status" role="status"><span v-for="task in activeScans" :key="task.id">{{ labels[task.state] || task.state }} · {{ taskPhase(task) }} <span v-if="taskProgress(task)">· {{ taskProgress(task) }}</span></span><button class="mg-small" @click="switchTab('settings')">查看扫描任务</button></div>
 
     <section v-if="tab==='gaps'" class="mg-section">
       <div class="mg-stats">
@@ -776,64 +894,87 @@ onUnmounted(onUnmountedCleanup)
             <button v-if="searchQuery" class="mg-clear" aria-label="清空搜索" @click="searchQuery=''">×</button>
           </div>
           <select v-model="typeFilter" aria-label="媒体类型">
-            <option value="all">全部类型</option>
-            <option value="movie">电影合集</option>
+            <option value="all">全部（合集 + 剧集）</option>
+            <option value="movie">电影（按单片）</option>
+            <option value="collection">电影合集</option>
             <option value="tv">电视剧</option>
           </select>
           <label class="mg-inline-check"><input v-model="groupTvSeasons" type="checkbox"> 同剧多季合并</label>
-          <select v-model="sortBy" aria-label="排序">
-            <option value="missing_desc">缺失最多</option>
-            <option value="completion_asc">完整率最低</option>
-            <option value="year_desc">年份最新</option>
-            <option value="title_asc">标题排序</option>
+          <select v-model="sortBy" aria-label="排序字段">
+            <option value="missing">确定缺失数量</option>
+            <option value="gaps">全部缺口数量</option>
+            <option value="unverified">待核实数量</option>
+            <option value="completion">完整率</option>
+            <option value="year">年份</option>
+            <option value="title">片名自然排序</option>
           </select>
+          <select v-model="sortDirection" aria-label="排序方向"><option value="desc">降序</option><option value="asc">升序</option></select>
+          <button :class="{'is-active':moreFilters}" :aria-expanded="moreFilters" @click="moreFilters=!moreFilters">更多筛选{{ activeFilterCount ? ` (${activeFilterCount})` : '' }}</button>
           <div class="mg-view-toggle" role="group" aria-label="视图">
             <button :class="{'is-active':viewMode==='grid'}" @click="viewMode='grid'">▦ 海报</button>
             <button :class="{'is-active':viewMode==='list'}" @click="viewMode='list'">☷ 列表</button>
           </div>
         </div>
 
+        <div v-if="moreFilters" class="mg-more-filters">
+          <label>缺口性质<select v-model="gapFilter"><option value="all">不限</option><option value="confirmed">有确定缺失</option><option value="unverified">含待核实</option><option value="verified">无待核实</option></select></label>
+          <label>订阅覆盖<select v-model="subscriptionFilter"><option value="all">不限</option><option value="none">未订阅</option><option value="partial">部分覆盖</option><option value="full">全部覆盖 / 已订阅</option></select></label>
+          <label>剧集缺口<select v-model="seasonGapFilter"><option value="all">不限</option><option value="whole">含整季确定缺失</option><option value="partial">含部分缺集的季</option></select></label>
+          <label>年份从<input v-model.number="yearMin" type="number" min="1800" max="2200" placeholder="不限"></label>
+          <label>年份至<input v-model.number="yearMax" type="number" min="1800" max="2200" placeholder="不限"></label>
+          <label>完整率 ≥ %<input v-model.number="completionMin" type="number" min="0" max="100" placeholder="不限"></label>
+          <label>完整率 ≤ %<input v-model.number="completionMax" type="number" min="0" max="100" placeholder="不限"></label>
+          <label>确定缺失 ≥<input v-model.number="missingMin" type="number" min="0" placeholder="不限"></label>
+          <p class="mg-filter-note">电影可切换为单片查看；剧集按当前合并方式统计。完整率未知的项目不会被当作 0%。</p>
+        </div>
+        <p v-if="rangeError" class="mg-read-error">{{ rangeError }}</p>
+
         <div class="mg-pills" role="group" aria-label="状态筛选">
           <button v-for="status in statusOrder" :key="status" :class="{'is-active':statusFilter===status}" @click="statusFilter=status">
-            {{ statusLabels[status] }} <b>{{ counts[status] || 0 }}</b>
+            {{ statusLabels[status] }} <b>{{ catalogPreview ? '—' : counts[status] || 0 }}</b>
           </button>
         </div>
 
         <div class="mg-select-tools">
-          <span>显示 {{ displayItems.length }} 项</span>
-          <button @click="selectAllCurrent()">全选当前结果 ({{ displayItems.length }})</button>
-          <button @click="invertCurrent()">反选</button>
+          <span>{{ catalogPreview ? '预览' : '显示' }} {{ displayItems.length }} 项<span v-if="typeFilter!=='movie' && groupTvSeasons">（剧集按剧合并）</span></span>
+          <button :disabled="!mutationsReady" @click="selectAllCurrent()">全选当前结果 ({{ displayItems.length }})</button>
+          <button :disabled="!mutationsReady" @click="invertCurrent()">反选</button>
           <button v-if="selectedKeys.length" @click="clearSelection()">清空选择</button>
+          <button @click="clearFilters()">清空筛选</button>
           <span class="mg-spacer"></span>
           <small>报告 {{ catalog?.report?.observed_at ? new Date(catalog.report.observed_at).toLocaleString() : '尚未生成' }}</small>
         </div>
       </div>
 
-      <p v-if="loading" class="mg-empty">正在读取缺口目录…</p>
-      <p v-else-if="!catalogItems.length" class="mg-empty">还没有可用报告。到「扫描与设置」开始一次扫描。</p>
-      <p v-else-if="!displayItems.length" class="mg-empty">当前筛选没有结果。可以切换状态胶囊或清空搜索。</p>
+      <div v-if="!catalogFetched && !catalogItems.length" class="mg-empty mg-first-load">
+        <h3>{{ catalogError ? '目录暂时不可用' : '正在打开媒体目录' }}</h3>
+        <p>{{ catalogError ? '读取已停止，可点击上方重新读取。' : '先读取已有报告；全库扫描会在后台单独运行。' }}</p>
+      </div>
+      <div v-else-if="catalogFetched && !catalog?.report" class="mg-empty mg-first-load"><h3>建立你的第一份媒体报告</h3><p>首次扫描只读取库存，进度会自动更新。你可以留在这里浏览陆续生成的结果。</p><button class="mg-primary" :disabled="loading || scans.some(t=>['QUEUED','RUNNING'].includes(t.state))" @click="startScan('baseline')">开始首次扫描</button></div>
+      <p v-else-if="!displayItems.length" class="mg-empty">当前筛选没有结果。可以切换状态或清空筛选。<button class="mg-small" @click="clearFilters()">清空筛选</button></p>
 
       <div v-else :class="viewMode==='grid' ? 'mg-grid' : 'mg-list'">
         <article v-for="(card,index) in renderedItems" :key="card.key" class="mg-card" :class="{'is-selected': isSelected(card)}">
           <label class="mg-check" @click.stop>
-            <input type="checkbox" :checked="isSelected(card)" :aria-label="`选择 ${card.title}`" @click.stop="toggleSelect(card,index,$event)">
+            <input type="checkbox" :checked="isSelected(card)" :disabled="!mutationsReady" :aria-label="`选择 ${card.title}`" @click.stop="toggleSelect(card,index,$event)">
           </label>
           <div class="mg-card-body" role="button" tabindex="0" @click="openDetail(card)" @keydown.enter="openDetail(card)">
             <div class="mg-poster" :class="{'mg-poster-empty': !posterUrl(card.poster)}">
               <img v-if="posterUrl(card.poster)" :src="posterUrl(card.poster)" alt="" loading="lazy" @error="($event.target as HTMLImageElement).style.display='none'">
-              <span>{{ card.media_type === 'movie' ? '系列' : '剧集' }}</span>
+              <span>{{ card.isMovieUnit ? '电影' : card.media_type === 'movie' ? '合集' : '剧集' }}</span>
             </div>
             <div class="mg-card-content">
               <div class="mg-card-heading">
                 <h3>{{ card.title || card.key }}</h3>
                 <span v-if="card.media_type==='tv' && card.season!==null && !card.isTvGroup" class="mg-season">{{ seasonLabel(card) }}</span>
-                <span v-if="card.covered || (card.subscription_ids || []).length" class="mg-badge mg-badge-green">已订阅</span>
+                <span v-if="subscriptionState(card)!=='none'" class="mg-badge mg-badge-green">{{ subscriptionState(card)==='partial' ? '部分已订阅' : '已订阅' }}</span>
                 <span v-if="card.summary?.unverified" class="mg-badge mg-badge-amber">含待核实</span>
               </div>
               <p class="mg-meta">
                 <span v-if="card.year">{{ card.year }}</span>
                 <span>拥有 {{ card.summary?.owned || 0 }} / 应有 {{ card.summary?.expected || 0 }}</span>
-                <span v-if="card.summary?.missing">缺 {{ card.summary.missing }}</span>
+                <span v-if="card.summary?.missing">确定缺失 {{ card.summary.missing }}</span>
+                <span>{{ typeof card.summary?.completion==='number' ? `完整率 ${Math.round(card.summary.completion*100)}%` : '完整率待核实' }}</span>
               </p>
               <p class="mg-missing">{{ missingText(card) }}</p>
 
@@ -842,24 +983,33 @@ onUnmounted(onUnmountedCleanup)
                   {{ season.label }} <span v-if="season.missing">缺{{ season.missing }}</span>
                   <span v-if="season.unverified" class="mg-amber">待{{ season.unverified }}</span>
                 </button>
+                <button v-if="card.seasons.length>8" class="mg-small" @click.stop="openDetail(card)">更多 {{ card.seasons.length-8 }} 季</button>
               </div>
 
               <div class="mg-card-actions">
-                <button v-if="(card.actionable_targets || []).length" class="mg-primary mg-small" @click.stop="quickCard(card)">一键补缺</button>
-                <button class="mg-small" @click.stop="openNativeSubscribe(card)">MP 订阅</button>
-                <button class="mg-small" @click.stop="openMpSearch(card)">MP 搜索</button>
-                <button v-if="(card.subscription_ids || []).length" class="mg-small" @click.stop="manageSubscription(card,'edit')">管理订阅</button>
-                <button v-if="(card.subscription_ids || []).length" class="mg-small" @click.stop="manageSubscription(card,'search')">立即搜索</button>
+                <button v-if="(card.actionable_targets || []).length" :disabled="!mutationsReady || isBusy(card.key) || !!batchProgress" class="mg-primary mg-small" @click.stop="quickCard(card)">一键补缺</button>
+                <button :disabled="!mutationsReady || isBusy(card.key) || !!batchProgress" class="mg-small" @click.stop="openNativeSubscribe(card)">{{ card.media_type==='movie' && !card.isMovieUnit && !singleTargetMovie(card) ? '选片订阅' : 'MP 订阅' }}</button>
+                <button class="mg-small" @click.stop="openMpSearch(card)">{{ card.media_type==='movie' && !card.isMovieUnit && !singleTargetMovie(card) ? '选片搜索' : 'MP 搜索' }}</button>
+                <button v-if="(card.subscription_ids || []).length" :disabled="!mutationsReady" class="mg-small" @click.stop="manageSubscription(card,'edit')">管理订阅</button>
+                <button v-if="(card.subscription_ids || []).length" :disabled="!mutationsReady" class="mg-small" @click.stop="manageSubscription(card,'search')">立即搜索</button>
                 <button class="mg-small" @click.stop="openDetail(card)">详情</button>
-                <button class="mg-small mg-muted" @click.stop="ignoreCard(card)">忽略</button>
+                <button :disabled="!mutationsReady || isBusy(card.key)" class="mg-small mg-muted" @click.stop="ignoreCard(card)">忽略</button>
               </div>
             </div>
           </div>
         </article>
       </div>
       <div v-if="displayItems.length > renderedItems.length" class="mg-load-more">
-        <button @click="renderLimit += 120">加载更多（剩余 {{ displayItems.length - renderedItems.length }}）</button>
+        <button @click="renderLimit += 48">加载更多（剩余 {{ displayItems.length - renderedItems.length }}）</button>
       </div>
+    </section>
+
+    <section v-if="operationResults.length && tab==='gaps'" class="mg-panel mg-operation-results" aria-live="polite">
+      <div class="mg-section-heading"><h3>本次操作结果</h3><button class="mg-small" :disabled="!!batchProgress" @click="operationResults=[]">收起结果</button></div>
+      <p>创建 {{ resultCounts.created }} · 已存在 {{ resultCounts.skipped }} · 需处理 {{ resultCounts.failed }}</p>
+      <p v-if="operationResults.some(r=>r.status==='UNKNOWN')" class="mg-read-error">部分目标未收到明确回执，请先在 MP 订阅页核对；这些目标不会自动重发。</p>
+      <button v-if="retryableTargets.length" :disabled="loading || !!batchProgress" class="mg-small" @click="retryFailedTargets()">重试失败 / 尚未提交的 {{ retryableTargets.length }} 项</button>
+      <details :open="resultCounts.failed>0"><summary>查看逐项结果</summary><article v-for="(row,index) in operationResults.slice(0,resultLimit)" :key="index" class="mg-result-row"><b>{{ row.originalTarget?.title }}<span v-if="row.originalTarget?.season!=null"> · 第 {{ row.originalTarget.season }} 季</span></b><span :class="{'mg-read-error':!['CREATED','SKIPPED_EXISTING'].includes(row.status)}">{{ labels[row.status] || row.status }}</span><small>{{ row.message }}</small></article><button v-if="operationResults.length>resultLimit" class="mg-small" @click="resultLimit+=50">显示更多结果</button></details>
     </section>
 
     <section v-if="tab==='ignore'" class="mg-section">
@@ -888,13 +1038,14 @@ onUnmounted(onUnmountedCleanup)
       <div class="mg-panel">
         <h3>扫描任务</h3>
         <div class="mg-toolbar">
-          <button @click="startScan('target_refresh')">刷新缺口报告</button>
-          <button @click="startScan('reconcile')">全库复查</button>
-          <button @click="startScan('poll')">立即轮询</button>
+          <button v-if="catalogFetched && !catalog?.report" class="mg-primary" :disabled="loading" @click="startScan('baseline')">首次扫描</button>
+          <button v-else :disabled="!catalogFetched || loading" @click="startScan('target_refresh')">刷新缺口报告</button>
+          <button :disabled="!catalog?.report || loading" @click="startScan('reconcile')">全库复查</button>
+          <button :disabled="!catalog?.report || loading" @click="startScan('poll')">立即轮询</button>
         </div>
-        <p v-if="!scans.length" class="mg-empty">没有扫描记录。</p>
+        <p v-if="!scans.length" class="mg-empty">没有扫描记录。</p><p v-else class="mg-muted">活动任务每 10 秒更新一次进度；任务完成后自动更新目录。</p><p v-if="scanPollErrors>=3" class="mg-read-error">任务状态读取暂时失败，请点击本页“刷新”恢复更新。</p>
         <article v-for="task in scans" :key="task.id" class="mg-task">
-          <div><b>{{ task.state }}</b> · {{ taskPhase(task) }} <span v-if="task.kind==='target_refresh'">· {{ task.pass_number ? '第'+task.pass_number+'遍' : '' }}</span><p>{{ task.kind }} · {{ task.updated_at || task.created_at }}</p></div>
+          <div><b>{{ labels[task.state] || task.state }}</b> · {{ taskPhase(task) }} <span v-if="taskProgress(task)">· {{ taskProgress(task) }}</span><p>{{ task.kind==='baseline' ? '首次扫描' : task.kind==='poll' ? '增量轮询' : '缺口复查' }} · {{ task.updated_at || task.created_at }}</p></div>
           <div class="mg-task-actions">
             <button v-if="['QUEUED','RUNNING'].includes(task.state)" @click="scanControl(task,'pause')">暂停</button>
             <button v-if="task.state==='PAUSED'" @click="scanControl(task,'resume')">继续</button>
@@ -951,12 +1102,14 @@ onUnmounted(onUnmountedCleanup)
       </details>
     </section>
 
-    <div v-if="selectedCards.length" class="mg-batch-bar">
-      <span>已选 {{ selectedCards.length }} 个项目（包含 {{ collectTargets(selectedCards).length }} 个待订阅目标）</span>
-      <button class="mg-primary" :disabled="loading || !collectTargets(selectedCards).length" @click="batchQuick('fill_gap')">一键批量补缺 ({{ collectTargets(selectedCards).length }})</button>
-      <button :disabled="loading" @click="batchQuick('upgrade')">一键批量洗版</button>
-      <button :disabled="loading" @click="batchIgnore()">批量忽略</button>
-      <button @click="clearSelection()">取消选择</button>
+    <div v-if="selectedCards.length && tab==='gaps' && !catalogPreview" class="mg-batch-bar">
+      <span>已选 {{ selectedCards.length }} 个项目（包含 {{ selectedFillTargets.length }} 个待订阅目标）</span>
+      <button class="mg-primary" :disabled="loading || !!batchProgress || !mutationsReady || !selectedFillTargets.length" @click="batchQuick('fill_gap')">一键批量补缺 ({{ selectedFillTargets.length }})</button>
+      <button :disabled="loading || !!batchProgress || !mutationsReady || !selectedUpgradeTargets.length" @click="batchQuick('upgrade')">批量洗版 ({{ selectedUpgradeTargets.length }})</button>
+      <button :disabled="loading || !!batchProgress || !mutationsReady" @click="batchIgnore()">批量忽略</button>
+      <button :disabled="!!batchProgress" @click="clearSelection()">取消选择</button>
+      <small class="mg-batch-note">剧集按所选季创建 MP 订阅；缺失集号用于说明缺口，不表示仅下载这些集。</small>
+      <strong v-if="batchProgress">已处理 {{ batchProgress.done }} / {{ batchProgress.total }}</strong>
     </div>
 
     <dialog ref="detailDialog" class="mg-dialog" @cancel.prevent="closeDetail" aria-label="媒体缺口详情">
@@ -971,20 +1124,20 @@ onUnmounted(onUnmountedCleanup)
               <img v-if="posterUrl(movie.poster)" :src="posterUrl(movie.poster)" alt="" loading="lazy">
               <div class="mg-detail-movie-main"><b>{{ movie.title }}</b><span v-if="movie.year"> · {{ movie.year }}</span><p>{{ labels[movie.inventory_state] || movie.inventory_state }}<span v-if="movie.covered || (movie.subscription_ids || []).length"> · 已订阅</span></p></div>
               <div class="mg-card-actions">
-                <button v-if="movie.inventory_state!=='owned'" class="mg-small mg-primary" @click.stop="guard(async()=>{await quickSubscribeTargets([targetFromMovie(movie)],'fill_gap')})">一键订阅</button>
-                <button class="mg-small" @click.stop="openNativeSubscribe({ ...detail.card, ...movie, movies: [] })">MP 订阅</button>
-                <button class="mg-small" @click.stop="openMpSearch({ ...detail.card, ...movie, movies: [] })">MP 搜索</button>
-                <button class="mg-small" @click.stop="openMpDetail({ ...detail.card, ...movie, movies: [] })">MP 详情</button>
-                <button class="mg-small mg-muted" @click.stop="guard(async()=>{await request('post','ignore-rules/batch',{items:[{kind:'unit',target:movie.key,reason:'详情忽略'}]});await refreshCatalog(true)})">忽略</button>
+                <button v-if="movie.inventory_state!=='owned' && movie.eligibility==='eligible' && !movie.ignored" :disabled="!mutationsReady || !!batchProgress" class="mg-small mg-primary" @click.stop="guard(async()=>{await quickSubscribeTargets([targetFromMovie(movie)],'fill_gap')})">一键订阅</button>
+                <button :disabled="!mutationsReady || isBusy(movie.key) || !!batchProgress" class="mg-small" @click.stop="openNativeSubscribe(singleMovieCard(movie))">MP 订阅</button>
+                <button class="mg-small" @click.stop="openMpSearch(singleMovieCard(movie))">MP 搜索</button>
+                <button class="mg-small" @click.stop="openMpDetail(singleMovieCard(movie))">MP 详情</button>
+                <button :disabled="!mutationsReady || isBusy(movie.key)" class="mg-small mg-muted" @click.stop="ignoreCard(singleMovieCard(movie))">忽略</button>
               </div>
             </article>
           </div>
-          <div class="mg-dialog-actions"><button @click="detailMovieSelection = (detail.card.movies || []).map((movie:any)=>movie.key)">全选电影</button><button class="mg-primary" :disabled="loading || !detailMovieSelection.length" @click="detailBatchSubscribe(false)">批量补缺选中项</button><button :disabled="loading || !detailMovieSelection.length" @click="detailBatchSubscribe(true)">批量洗版选中项</button></div>
+          <div class="mg-dialog-actions"><button @click="detailMovieSelection = (detail.card.movies || []).map((movie:any)=>movie.key)">全选电影</button><button class="mg-primary" :disabled="loading || !!batchProgress || !mutationsReady || !detailMovieSelection.length" @click="detailBatchSubscribe(false)">批量补缺选中项</button><button :disabled="loading || !!batchProgress || !mutationsReady || !detailMovieSelection.length" @click="detailBatchSubscribe(true)">批量洗版选中项</button></div>
         </template>
 
         <template v-else-if="detail.kind==='tvgroup'">
           <p class="mg-muted">同一部剧的多个季，点季标签或下方按钮单独处理；一键补缺会提交所有待补季。</p>
-          <div class="mg-dialog-actions"><button class="mg-primary" :disabled="loading" @click="quickCard(detail.card)">一键补缺本剧所有待补季</button><button @click="openNativeSubscribe(detail.card)">MP 订阅</button><button @click="openMpSearch(detail.card)">MP 搜索</button></div>
+          <div class="mg-dialog-actions"><button class="mg-primary" :disabled="loading || !mutationsReady || isBusy(detail.card.key) || !!batchProgress" @click="quickCard(detail.card)">一键补缺本剧所有待补季</button><button @click="openNativeSubscribe(detail.card)">MP 订阅</button><button @click="openMpSearch(detail.card)">MP 搜索</button></div>
           <div class="mg-season-list">
             <button v-for="season in detail.card.seasons || []" :key="season.key" class="mg-season-row" @click="openSeasonDetail(season)">
               <b>第 {{ season.season }} 季</b><span>{{ missingText(season) }}</span><span>{{ season.summary?.owned || 0 }} / {{ season.summary?.expected || 0 }}</span>
@@ -993,10 +1146,11 @@ onUnmounted(onUnmountedCleanup)
         </template>
 
         <template v-else>
+          <p class="mg-scope-note">本季补缺会创建该季的 MoviePilot 订阅，由 MP 按当前规则追踪；不限制为页面列出的少数集。</p>
           <p class="mg-muted">{{ seasonLabel(detail.card) }} · 拥有 {{ detail.card.summary?.owned || 0 }} / 应有 {{ detail.card.summary?.expected || 0 }} · {{ missingText(detail.card) }}</p>
           <div class="mg-dialog-actions">
-            <button class="mg-primary" :disabled="loading" @click="quickCard(detail.card)">一键订阅本季</button>
-            <button :disabled="loading" @click="quickCard(detail.card,'upgrade')">本季洗版</button>
+            <button class="mg-primary" :disabled="loading || !mutationsReady || isBusy(detail.card.key) || !!batchProgress" @click="quickCard(detail.card)">一键订阅本季</button>
+            <button :disabled="loading || !mutationsReady || isBusy(detail.card.key) || !!batchProgress" @click="quickCard(detail.card,'upgrade')">本季洗版</button>
             <button @click="openNativeSubscribe(detail.card)">MP 订阅</button>
             <button @click="openMpSearch(detail.card)">MP 搜索本季</button>
             <button @click="openMpDetail(detail.card)">MP 详情</button>
@@ -1018,125 +1172,150 @@ onUnmounted(onUnmountedCleanup)
 </template>
 
 <style scoped>
-.mg-page { max-width: 1320px; margin: 0 auto; padding: 24px 24px 120px; color: #17332b; }
+.mg-page { --mg-bg:#f4f7f5; --mg-surface:#fff; --mg-raised:#f8fbfa; --mg-text:#17332b; --mg-muted:#536c62; --mg-border:#c9d8d2; --mg-accent:#176d58; --mg-accent-soft:#e4f2ec; --mg-primary:#247867; --mg-warning:#8a5600; --mg-warning-bg:#fff2cf; --mg-error:#9c2f25; --mg-error-bg:#fff0ed; color-scheme:light; max-width:1500px; margin:0 auto; padding:22px 24px 140px; color:var(--mg-text); background:var(--mg-bg); border-radius:14px; }
+.mg-page[data-theme=dark] { --mg-bg:#0e1725; --mg-surface:#162233; --mg-raised:#1c2b3e; --mg-text:#edf5f1; --mg-muted:#aec2b9; --mg-border:#344b50; --mg-accent:#85dfbc; --mg-accent-soft:#223d35; --mg-primary:#246e56; --mg-warning:#f2cb77; --mg-warning-bg:#3b3019; --mg-error:#ffb7ad; --mg-error-bg:#3b2428; color-scheme:dark; }
+.mg-page h1, .mg-page h2, .mg-page h3, .mg-page h4, .mg-page strong, .mg-page b, .mg-page label { color:var(--mg-text); }
+.mg-page .mg-card-heading h3, .mg-page .mg-panel h3, .mg-page .mg-dialog h2 { color:var(--mg-text); }
+.mg-page input::placeholder { color:var(--mg-muted); opacity:.9; }
+.mg-page button:focus-visible, .mg-page input:focus-visible, .mg-page select:focus-visible, .mg-page [role=button]:focus-visible { outline:2px solid var(--mg-accent); outline-offset:2px; }
+.mg-read-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; padding:10px 12px; margin:0 0 14px; background:var(--mg-accent-soft); border:1px solid var(--mg-border); border-radius:10px; color:var(--mg-text); font-size:13px; }
+.mg-read-error { color:var(--mg-error); }
+.mg-more-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px; padding:15px 0 5px; border-top:1px solid var(--mg-border); margin-top:12px; }
+.mg-more-filters label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--mg-muted); }
+.mg-more-filters input, .mg-more-filters select { width:100%; box-sizing:border-box; }
+.mg-filter-note { grid-column:1/-1; margin:0; font-size:12px; color:var(--mg-muted); }
+.mg-first-load { border:1px dashed var(--mg-border); padding:24px; border-radius:12px; background:var(--mg-surface); }
+.mg-first-load h3 { margin:0 0 8px; font-size:18px; }
+.mg-first-load p { margin:0 0 12px; }
+.mg-section-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
+.mg-section-heading h2, .mg-section-heading h3, .mg-section-heading p { margin:0; }
+.mg-section-heading p { color:var(--mg-muted); margin-top:5px; }
+.mg-result-row { display:grid; grid-template-columns:minmax(140px,1fr) auto; gap:5px 14px; padding:9px 0; border-top:1px solid var(--mg-border); font-size:13px; }
+.mg-result-row small { grid-column:1/-1; color:var(--mg-muted); overflow-wrap:anywhere; }
+.mg-operation-results summary { cursor:pointer; padding:10px 0; }
+.mg-scope-note, .mg-batch-note { color:var(--mg-muted); font-size:12px; line-height:1.5; }
+.mg-batch-note { flex-basis:100%; }
+
 .mg-header { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 14px; }
 .mg-header h1 { margin: 3px 0 6px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -.03em; }
-.mg-header h1 small { font-size: 12px; font-weight: 500; color: #687b73; letter-spacing: .08em; margin-left: 6px; }
-.mg-header p { margin: 0; color: #5d7269; max-width: 670px; line-height: 1.55; }
-.mg-eyebrow { color: #247867; font-size: 11px; font-weight: 800; letter-spacing: .16em; }
+.mg-header h1 small { font-size: 12px; font-weight: 500; color: var(--mg-muted); letter-spacing: .08em; margin-left: 6px; }
+.mg-header p { margin: 0; color: var(--mg-muted); max-width: 670px; line-height: 1.55; }
+.mg-eyebrow { color: var(--mg-accent); font-size: 11px; font-weight: 800; letter-spacing: .16em; }
 .mg-header-actions, .mg-toolbar, .mg-dialog-actions, .mg-card-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .mg-page button, .mg-page select, .mg-page input { font: inherit; }
-.mg-page button { border: 1px solid #c9d8d2; background: #fff; color: #17332b; border-radius: 9px; padding: 8px 12px; cursor: pointer; }
-.mg-page button:hover { border-color: #247867; }
+.mg-page button { border: 1px solid var(--mg-border); background: var(--mg-surface); color: var(--mg-text); border-radius: 9px; padding: 8px 12px; cursor: pointer; }
+.mg-page button:hover { border-color: var(--mg-accent); }
 .mg-page button:disabled { opacity: .45; cursor: default; }
-.mg-page .mg-primary { border-color: #247867; background: #247867; color: #fff; font-weight: 700; }
+.mg-page .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; font-weight: 700; }
 .mg-page .mg-small { padding: 6px 9px; font-size: 12px; }
-.mg-page .mg-muted { color: #6d7f78; }
+.mg-page .mg-muted { color: var(--mg-muted); }
 .mg-page .mg-spacer { flex: 1; }
-.mg-tabs { display: flex; gap: 4px; border-bottom: 1px solid #dbe6e1; margin: 14px 0 20px; }
-.mg-tabs button { border: 0; border-radius: 0; border-bottom: 3px solid transparent; background: transparent; color: #657a71; padding: 11px 16px; font-weight: 700; }
-.mg-tabs button.is-active { color: #1d6f5d; border-bottom-color: #247867; }
+.mg-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--mg-border); margin: 14px 0 20px; }
+.mg-tabs button { border: 0; border-radius: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--mg-muted); padding: 11px 16px; font-weight: 700; }
+.mg-tabs button.is-active { color: var(--mg-accent); border-bottom-color: var(--mg-accent); }
 .mg-stats { display: grid; grid-template-columns: repeat(6, minmax(100px, 1fr)); gap: 10px; margin-bottom: 16px; }
-.mg-stats article { border: 1px solid #dbe6e1; border-radius: 12px; padding: 12px 14px; background: linear-gradient(145deg, #fff, #f4faf7); }
-.mg-stats span { display: block; color: #6b7f77; font-size: 12px; }
+.mg-stats article { border: 1px solid var(--mg-border); border-radius: 12px; padding: 12px 14px; background: var(--mg-surface); }
+.mg-stats span { display: block; color: var(--mg-muted); font-size: 12px; }
 .mg-stats strong { display: block; margin-top: 3px; font-size: 23px; }
-.mg-panel { border: 1px solid #dbe6e1; border-radius: 14px; background: #fff; padding: 15px; margin-bottom: 16px; box-shadow: 0 8px 26px #1b4c3d0b; }
+.mg-panel { border: 1px solid var(--mg-border); border-radius: 14px; background: var(--mg-surface); padding: 15px; margin-bottom: 16px; box-shadow: 0 8px 26px #1b4c3d0b; }
 .mg-panel h3 { margin: 0 0 10px; font-size: 15px; }
 .mg-search-row { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
 .mg-search { position: relative; flex: 1 1 280px; min-width: 220px; }
-.mg-search input { width: 100%; box-sizing: border-box; border: 1px solid #c9d8d2; border-radius: 10px; padding: 10px 34px 10px 33px; background: #f8fbfa; outline: none; }
-.mg-search input:focus { border-color: #247867; box-shadow: 0 0 0 3px #2478671a; }
-.mg-search-icon { position: absolute; left: 11px; top: 8px; color: #688179; font-size: 19px; }
+.mg-search input { width: 100%; box-sizing: border-box; border: 1px solid var(--mg-border); border-radius: 10px; padding: 10px 34px 10px 33px; background: var(--mg-raised); outline: none; }
+.mg-search input:focus { border-color: var(--mg-accent); box-shadow: 0 0 0 3px #2478671a; }
+.mg-search-icon { position: absolute; left: 11px; top: 8px; color: var(--mg-muted); font-size: 19px; }
 .mg-clear { position: absolute; right: 4px; top: 4px; border: 0; background: transparent; font-size: 18px; }
-.mg-search-row select, .mg-panel select, .mg-panel input:not([type=checkbox]) { border: 1px solid #c9d8d2; border-radius: 9px; padding: 8px 9px; background: #fff; color: #17332b; }
-.mg-inline-check { color: #536c62; font-size: 13px; white-space: nowrap; }
-.mg-view-toggle { display: flex; border: 1px solid #c9d8d2; border-radius: 9px; overflow: hidden; }
+.mg-search-row select, .mg-panel select, .mg-panel input:not([type=checkbox]) { border: 1px solid var(--mg-border); border-radius: 9px; padding: 8px 9px; background: var(--mg-surface); color: var(--mg-text); }
+.mg-inline-check { color: var(--mg-muted); font-size: 13px; white-space: nowrap; }
+.mg-view-toggle { display: flex; border: 1px solid var(--mg-border); border-radius: 9px; overflow: hidden; }
 .mg-view-toggle button { border: 0; border-radius: 0; padding: 8px 10px; }
-.mg-view-toggle button.is-active { background: #e4f2ec; color: #1c6d5a; font-weight: 700; }
+.mg-view-toggle button.is-active { background: var(--mg-accent-soft); color: var(--mg-accent); font-weight: 700; }
 .mg-pills { display: flex; gap: 7px; flex-wrap: wrap; margin: 12px 0 10px; }
-.mg-pills button { border: 1px solid #d7e1dc; background: #f8fbfa; border-radius: 999px; padding: 7px 12px; font-size: 13px; }
-.mg-pills button.is-active { border-color: #247867; background: #247867; color: #fff; }
+.mg-pills button { border: 1px solid var(--mg-border); background: var(--mg-raised); border-radius: 999px; padding: 7px 12px; font-size: 13px; }
+.mg-pills button.is-active { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; }
 .mg-pills b { font-size: 11px; opacity: .85; margin-left: 3px; }
-.mg-select-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: #60766d; font-size: 12px; }
+.mg-select-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--mg-muted); font-size: 12px; }
 .mg-select-tools button { padding: 5px 8px; font-size: 12px; }
-.mg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; align-items: stretch; }
+.mg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; align-items: stretch; }
 .mg-list { display: flex; flex-direction: column; gap: 8px; }
-.mg-card { position: relative; border: 1px solid #dbe6e1; border-radius: 14px; background: #fff; overflow: hidden; transition: box-shadow .15s, border-color .15s; }
-.mg-card:hover { border-color: #9bbdb0; box-shadow: 0 10px 26px #1b4c3d12; }
-.mg-card.is-selected { border-color: #247867; box-shadow: 0 0 0 2px #24786733; }
-.mg-check { position: absolute; z-index: 3; top: 9px; left: 9px; display: grid; place-items: center; width: 27px; height: 27px; border-radius: 8px; background: #ffffffe8; border: 1px solid #cbd9d3; }
-.mg-check input { width: 16px; height: 16px; accent-color: #247867; cursor: pointer; }
+.mg-card { position: relative; border: 1px solid var(--mg-border); border-radius: 14px; background: var(--mg-surface); overflow: hidden; transition: box-shadow .15s, border-color .15s; }
+.mg-card:hover { border-color: var(--mg-border); box-shadow: 0 10px 26px #1b4c3d12; }
+.mg-card.is-selected { border-color: var(--mg-accent); box-shadow: 0 0 0 2px #24786733; }
+.mg-check { position: absolute; z-index: 3; top: 9px; left: 9px; display: grid; place-items: center; width: 27px; height: 27px; border-radius: 8px; background: var(--mg-surface); border: 1px solid var(--mg-border); }
+.mg-check input:disabled { cursor:default; opacity:.5; }
+.mg-check input { width: 16px; height: 16px; accent-color: var(--mg-accent); cursor: pointer; }
 .mg-card-body { display: flex; flex-direction: column; cursor: pointer; min-height: 100%; }
-.mg-poster { position: relative; background: #e9f1ed; aspect-ratio: 2/3; overflow: hidden; }
+.mg-poster { position: relative; background: var(--mg-raised); aspect-ratio: 2/3; max-height: 300px; overflow: hidden; }
 .mg-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .mg-poster span { position: absolute; right: 8px; bottom: 8px; color: #fff; background: #243e35c9; border-radius: 5px; padding: 2px 6px; font-size: 10px; }
-.mg-poster-empty { display: grid; place-items: center; color: #5d7b70; }
+.mg-poster-empty { display: grid; place-items: center; color: var(--mg-muted); }
 .mg-poster-empty span { position: static; background: transparent; color: inherit; font-size: 13px; }
 .mg-card-content { padding: 12px; display: flex; flex-direction: column; gap: 7px; flex: 1; }
 .mg-card-heading { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .mg-card-heading h3 { flex: 1 1 100%; margin: 0; font-size: 16px; line-height: 1.3; }
-.mg-season { color: #617a70; font-size: 12px; }
+.mg-season { color: var(--mg-muted); font-size: 12px; }
 .mg-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 7px; font-size: 11px; font-weight: 700; }
-.mg-badge-green { color: #17604d; background: #dff3ea; }
-.mg-badge-amber { color: #815a0a; background: #fff2cf; }
-.mg-meta { display: flex; gap: 9px; flex-wrap: wrap; margin: 0; color: #71857c; font-size: 12px; }
-.mg-missing { margin: 0; color: #3d5d51; font-size: 13px; line-height: 1.55; word-break: break-word; }
+.mg-badge-green { color: var(--mg-accent); background: var(--mg-accent-soft); }
+.mg-badge-amber { color: var(--mg-warning); background: var(--mg-warning-bg); }
+.mg-meta { display: flex; gap: 9px; flex-wrap: wrap; margin: 0; color: var(--mg-muted); font-size: 12px; }
+.mg-missing { margin: 0; color: var(--mg-muted); font-size: 13px; line-height: 1.55; word-break: break-word; }
 .mg-season-tags { display: flex; flex-wrap: wrap; gap: 6px; }
-.mg-season-tag { border: 1px solid #bcd9cc; border-radius: 7px; background: #f0f9f5; color: #1d6d59; padding: 4px 7px; font-size: 12px; }
-.mg-season-tag span { color: #a26000; margin-left: 4px; }
-.mg-amber { color: #a26000 !important; }
+.mg-season-tag { border: 1px solid var(--mg-border); border-radius: 7px; background: var(--mg-accent-soft); color: var(--mg-accent); padding: 4px 7px; font-size: 12px; }
+.mg-season-tag span { color: var(--mg-warning); margin-left: 4px; }
+.mg-amber { color: var(--mg-warning) !important; }
 .mg-card-actions { margin-top: auto; padding-top: 3px; gap: 6px; }
 .mg-card-actions button { white-space: nowrap; }
 .mg-list .mg-card-body { flex-direction: row; align-items: stretch; }
-.mg-list .mg-poster { width: 76px; min-width: 76px; aspect-ratio: auto; border-radius: 10px; margin: 9px 0 9px 44px; }
+.mg-list .mg-poster { max-height:130px; width: 76px; min-width: 76px; aspect-ratio: auto; border-radius: 10px; margin: 9px 0 9px 44px; }
 .mg-list .mg-card-content { padding: 12px 12px 12px 14px; }
 .mg-list .mg-card-heading h3 { flex: 1 1 auto; }
 .mg-list .mg-check { top: 12px; }
 .mg-list .mg-card-actions { margin-top: 3px; }
 .mg-rule-list { display: flex; flex-direction: column; gap: 8px; }
-.mg-rule { display: flex; align-items: center; gap: 10px; border: 1px solid #dbe6e1; border-radius: 10px; background: #fff; padding: 10px 12px 10px 46px; position: relative; }
+.mg-rule { display: flex; align-items: center; gap: 10px; border: 1px solid var(--mg-border); border-radius: 10px; background: var(--mg-surface); padding: 10px 12px 10px 46px; position: relative; }
 .mg-rule .mg-check { top: 9px; left: 10px; }
 .mg-rule-main { flex: 1; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
-.mg-rule-main small { color: #7a8c84; flex-basis: 100%; }
-.mg-task { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-top: 1px solid #edf2ef; padding: 9px 0; }
+.mg-rule-main small { color: var(--mg-muted); flex-basis: 100%; }
+.mg-task { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-top: 1px solid var(--mg-border); padding: 9px 0; }
 .mg-task:first-of-type { border-top: 0; }
-.mg-task p { margin: 3px 0 0; color: #75877f; font-size: 12px; }
+.mg-task p { margin: 3px 0 0; color: var(--mg-muted); font-size: 12px; }
 .mg-task-actions { display: flex; gap: 6px; }
 .mg-settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px 14px; margin: 12px 0; }
-.mg-settings-grid label { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #4c665c; font-size: 13px; }
+.mg-settings-grid label { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--mg-muted); font-size: 13px; }
 .mg-settings-grid label input:not([type=checkbox]) { width: 120px; box-sizing: border-box; }
 .mg-settings-grid label:has(input[type=checkbox]) { justify-content: flex-start; }
-.mg-advanced summary { cursor: pointer; font-weight: 700; color: #325a4e; }
+.mg-advanced summary { cursor: pointer; font-weight: 700; color: var(--mg-muted); }
 .mg-advanced h3 { margin-top: 14px; }
-.mg-batch-bar { position: fixed; z-index: 30; left: 50%; bottom: 18px; transform: translateX(-50%); width: min(940px, calc(100vw - 28px)); box-sizing: border-box; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 12px; border: 1px solid #9bbdb0; border-radius: 14px; background: #fffffff5; box-shadow: 0 12px 40px #183f3226; backdrop-filter: blur(8px); font-size: 13px; }
-.mg-batch-bar span { margin-right: auto; color: #345c4f; }
-.mg-empty { color: #6d8078; padding: 18px 4px; }
+.mg-batch-bar { position: fixed; z-index: 30; left: 50%; bottom: 18px; transform: translateX(-50%); width: min(940px, calc(100vw - 28px)); box-sizing: border-box; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--mg-border); border-radius: 14px; background: var(--mg-surface); box-shadow: 0 12px 40px #183f3226; backdrop-filter: blur(8px); font-size: 13px; }
+.mg-batch-bar span { margin-right: auto; color: var(--mg-muted); }
+.mg-empty { color: var(--mg-muted); padding: 18px 4px; }
 .mg-load-more { display: flex; justify-content: center; padding: 16px 0 4px; }
-.mg-error { color: #9c2f25; background: #fff0ed; border: 1px solid #e8b8b1; border-radius: 9px; padding: 9px 12px; }
+.mg-error { color: var(--mg-error); background: var(--mg-error-bg); border: 1px solid var(--mg-border); border-radius: 9px; padding: 9px 12px; }
 .mg-toast { position: fixed; z-index: 50; top: 18px; left: 50%; transform: translateX(-50%); border-radius: 10px; padding: 10px 16px; color: #fff; background: #1e6e5a; box-shadow: 0 10px 30px #0003; font-size: 13px; }
 .mg-toast-warning { background: #8b5d0a; }
 .mg-toast-error { background: #9c2f25; }
 .mg-toast-info { background: #345a78; }
-.mg-dialog { width: min(900px, calc(100vw - 28px)); max-height: 86vh; overflow: auto; border: 1px solid #b9d0c4; border-radius: 16px; padding: 0; background: #fff; color: #17332b; box-shadow: 0 24px 90px #0005; }
+.mg-dialog { width: min(900px, calc(100vw - 28px)); max-height: 86vh; overflow: auto; border: 1px solid var(--mg-border); border-radius: 16px; padding: 0; background: var(--mg-surface); color: var(--mg-text); box-shadow: 0 24px 90px #0005; }
 .mg-dialog::backdrop { background: #12281f8a; }
-.mg-dialog-head { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 16px 18px; border-bottom: 1px solid #e2ece7; position: sticky; top: 0; background: #fff; z-index: 2; }
+.mg-dialog-head { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 16px 18px; border-bottom: 1px solid var(--mg-border); position: sticky; top: 0; background: var(--mg-surface); z-index: 2; }
 .mg-dialog-head h2 { margin: 0; font-size: 20px; }
 .mg-dialog > p, .mg-dialog > .mg-dialog-actions, .mg-dialog > .mg-season-list, .mg-dialog > .mg-detail-movies, .mg-dialog > .mg-episode-list { margin-left: 18px; margin-right: 18px; }
 .mg-dialog > p { margin-top: 12px; }
 .mg-dialog-actions { margin-top: 12px; margin-bottom: 12px; }
 .mg-detail-movies { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
-.mg-detail-movie { display: flex; align-items: center; gap: 10px; padding: 9px; border: 1px solid #e1ebe6; border-radius: 10px; position: relative; }
+.mg-detail-movie { display: flex; align-items: center; gap: 10px; padding: 9px; border: 1px solid var(--mg-border); border-radius: 10px; position: relative; }
 .mg-detail-movie .mg-check { position: static; flex: none; }
-.mg-detail-movie img { width: 42px; height: 60px; object-fit: cover; border-radius: 5px; background: #edf3ef; }
+.mg-detail-movie img { width: 42px; height: 60px; object-fit: cover; border-radius: 5px; background: var(--mg-raised); }
 .mg-detail-movie-main { min-width: 140px; flex: 1; }
-.mg-detail-movie-main p { margin: 3px 0 0; color: #6d8078; font-size: 12px; }
+.mg-detail-movie-main p { margin: 3px 0 0; color: var(--mg-muted); font-size: 12px; }
 .mg-season-list { display: flex; flex-direction: column; gap: 7px; margin-top: 14px; margin-bottom: 16px; }
 .mg-season-row { display: grid; grid-template-columns: 90px 1fr auto; gap: 10px; text-align: left; align-items: center; }
 .mg-episode-list { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; margin-bottom: 20px; }
-.mg-episode { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 9px; border-top: 1px solid #edf2ef; font-size: 13px; }
-.mg-episode-no { min-width: 40px; font-weight: 800; color: #246857; }
+.mg-episode { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 9px; border-top: 1px solid var(--mg-border); font-size: 13px; }
+.mg-episode-no { min-width: 40px; font-weight: 800; color: var(--mg-accent); }
 .mg-episode-state { min-width: 60px; }
-.mg-episode details { flex-basis: 100%; color: #657a71; }
+.mg-episode details { flex-basis: 100%; color: var(--mg-muted); }
+.mg-page .mg-pills button.is-active b, .mg-page .mg-primary strong { color:#fff; }
 @media (max-width: 760px) {
   .mg-page { padding: 14px; }
   .mg-header { flex-direction: column; }

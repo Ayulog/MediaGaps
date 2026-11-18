@@ -113,6 +113,12 @@ class RecheckTests(unittest.TestCase):
         self.assertEqual(self.emby.page.call_count,4)
         self.assertEqual(self.store.list('actions'),[])
 
+    def test_host_package_update_can_run_read_only_recheck(self):
+        old=dict(self.context,host_fingerprint='old-host',scope_id='scope-old',scope_revision=1)
+        current=dict(self.context,host_fingerprint='new-host',scope_id='scope-new',scope_revision=1)
+        self.assertTrue(compatible_recheck_context(old,current))
+        self.assertFalse(compatible_recheck_context(old,dict(current,scope_revision=2)))
+
     def test_host_transition_rejects_unknown_hosts_and_changed_policy(self):
         previous,current=next(iter(READ_ONLY_HOST_TRANSITIONS))
         old=dict(self.context,host_fingerprint=previous)

@@ -168,7 +168,7 @@ class APITests(unittest.TestCase):
         self.assertEqual(empty['items'],[])
         class Reader:
             rows=[{'id':42,'media_source':'themoviedb','media_id':'102','type':'电影','season':None,'state':'订阅中'},
-                  {'id':99,'media_source':'themoviedb','media_id':'200','type':'电视剧','season':1,'state':'订阅中'}]
+                  {'id':99,'media_source':'themoviedb','media_id':'200','type':'电视剧','season':1,'state':'订阅中','total_episode':2}]
             def list_all(self): return list(self.rows)
         self.plugin.coverage=SubscriptionCoverage(Reader())
         with self.store.transaction() as tx:
@@ -308,6 +308,7 @@ class APITests(unittest.TestCase):
         spec.loader.exec_module(mod)
         plugin = mod.MediaGaps()
         plugin.store = self.store
+        plugin.config = dict(DEFAULTS, subscription_enabled=True)
         plugin.context = dict(self.context)
         self.assertEqual(plugin._next_delay(), 30)
         with self.store.transaction() as tx:

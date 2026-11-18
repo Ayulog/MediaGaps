@@ -12,9 +12,12 @@ class Store:
     Large inventory is one record per Item, never a single mutable JSON document.
     The guard UPDATE serializes mutations across threads/processes on SQLite and PostgreSQL.
     """
+    CACHED_NS = frozenset(('tasks', 'plans', 'actions', 'rules'))
+
     def __init__(self, engine):
         self.engine = engine
         self.lock = RLock()
+        self._ns_cache = {}
         md = MetaData()
         self.records = Table('mediagaps_record', md,
             Column('namespace', String(160), primary_key=True), Column('key', String(500), primary_key=True),
@@ -40,11 +43,22 @@ class Store:
 
     @contextmanager
     def transaction(self):
-        with self.lock, self.engine.begin() as conn:
-            conn.execute(update(self.guard).where(self.guard.c.id == 1).values(epoch=self.guard.c.epoch + 1))
-            yield Transaction(self, conn)
+        with self.lock:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(update(self.guard).where(self.guard.c.id == 1).values(epoch=self.guard.c.epoch + 1))
+                    yield Transaction(self, conn)
+            except Exception:
+                self._ns_cache.clear()
+                raise
 
     def get(self, ns, key, default=None):
+        if ns in self.CACHED_NS:
+            with self.lock:
+                bucket = self._ns_cache.get(ns)
+                if bucket is not None:
+                    val = bucket.get(str(key))
+                    return copy.deepcopy(val) if val is not None else copy.deepcopy(default)
         with self.engine.connect() as conn:
             return Transaction(self, conn).get(ns, key, default)
 
@@ -54,6 +68,17 @@ class Store:
 
     def list_all(self, ns, batch=1000):
         """Read every record in a namespace; never truncate recovery/scheduling."""
+        if ns in self.CACHED_NS:
+            with self.lock:
+                bucket = self._ns_cache.get(ns)
+                if bucket is not None:
+                    return [copy.deepcopy(bucket[k]) for k in sorted(bucket)]
+                t = self.records
+                with self.engine.connect() as conn:
+                    rows = conn.execute(select(t.c.key, t.c.data).where(t.c.namespace == ns).order_by(t.c.key)).all()
+                bucket = {row[0]: json.loads(row[1]) for row in rows}
+                self._ns_cache[ns] = bucket
+                return [copy.deepcopy(bucket[k]) for k in sorted(bucket)]
         rows, offset = [], 0
         while True:
             page = self.list(ns, batch, offset)
@@ -132,6 +157,7 @@ class Transaction:
         return [row[0] for row in self.conn.execute(select(t.c.key).where(t.c.namespace == ns).order_by(t.c.key))]
 
     def delete_namespace(self, ns):
+        self.store._ns_cache.pop(ns, None)
         t = self.store.records
         return int(self.conn.execute(delete(t).where(t.c.namespace == ns)).rowcount)
 
@@ -142,12 +168,19 @@ class Transaction:
         changed = self.conn.execute(update(t).where(t.c.namespace == ns, t.c.key == key).values(data=data, revision=t.c.revision+1))
         if not changed.rowcount:
             self.conn.execute(insert(t).values(namespace=ns, key=key, revision=1, data=data))
+        bucket = self.store._ns_cache.get(ns)
+        if bucket is not None:
+            bucket[key] = copy.deepcopy(value)
 
     def remove(self, ns, key):
         t = self.store.records
         self.conn.execute(delete(t).where(t.c.namespace == ns, t.c.key == str(key)))
+        bucket = self.store._ns_cache.get(ns)
+        if bucket is not None:
+            bucket.pop(str(key), None)
 
     def clear_namespace(self, ns):
         if not ns.startswith(('cache:', 'staging:')):
             raise DomainError('PROTECTED_DATA')
+        self.store._ns_cache.pop(ns, None)
         self.conn.execute(delete(self.store.records).where(self.store.records.c.namespace == ns))

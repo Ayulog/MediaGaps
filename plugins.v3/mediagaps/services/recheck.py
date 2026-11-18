@@ -39,7 +39,14 @@ def compatible_recheck_context(old, current):
     if old.get('contract') != current.get('contract'):
         return False
     if old.get('host_fingerprint') != current.get('host_fingerprint'):
-        return False
+        # A host/package update changes the fingerprint and its derived
+        # scope_id. A read-only two-pass recheck is still safe: it verifies
+        # server, access and library topology again and publishes under the
+        # new context. Require the same known scope revision; capability and
+        # action gates are checked separately.
+        return (old.get('scope_revision') is not None
+                and current.get('scope_revision') is not None
+                and old['scope_revision'] == current['scope_revision'])
     if old.get('scope_id') and current.get('scope_id') and old['scope_id'] != current['scope_id']:
         return False
     if old.get('scope_revision') is not None and current.get('scope_revision') is not None \
@@ -60,18 +67,31 @@ class TargetRecheck:
             if any(t['state'] in ('RUNNING','QUEUED','PAUSED') for t in tx.list_all('tasks')):
                 raise DomainError('SCAN_ALREADY_ACTIVE')
             old = next((t for t in tx.list_all('tasks') if t['generation']==active['generation']),None)
+            if old is None and active.get('partial'):
+                # Cold-start partial generations are snapshots of a still
+                # running baseline. After restart, recover its inventory task
+                # rather than making the visible partial report unrefreshable.
+                old = next((t for t in tx.list_all('tasks')
+                            if t.get('generation') == active.get('inventory_generation')), None)
             if not old or not compatible_recheck_context(old['context'], self.scanner.context):
                 raise DomainError('SCOPE_CHANGED')
-            task = dict(old, id=uuid.uuid4().hex, generation=uuid.uuid4().hex,
+            # A new attempt must not inherit old errors, progress counters,
+            # completion markers or metadata retry phases. The source report
+            # remains untouched until this attempt publishes atomically.
+            task = dict(id=uuid.uuid4().hex, generation=uuid.uuid4().hex,
                         context=dict(self.scanner.context), source_context=dict(old['context']),
                         kind='target_refresh', state='QUEUED', phase='recheck_server',
                         source_generation=active['generation'], created_at=utcnow(),
+                        server=dict(old['server']), libraries=list(old['libraries']),
                         requests=0, not_before=0, library_index=0, offset=0, total=None,
-                        pass_number=1, coverage_pages=[], metadata_queue=[], rebuild_offset=0)
+                        pass_number=1, coverage_pages=[], metadata_queue=[], rebuild_offset=0,
+                        metadata_done=0, metadata_errors=0, metadata_warnings=[], errors=[],
+                        dirty_snapshot={row['target']: row.get('revision', 0)
+                                        for row in tx.list_all('dirty') if row.get('target')},
+                        retry_metadata_work=[dict(error['work']) for error in old.get('errors', [])
+                                             if isinstance(error.get('work'), dict)])
             task['inventory_generation']=task['generation']
             task['inventory_observed_at']=task['created_at']
-            task.pop('negative_evidence',None)
-            task.pop('recheck_completed',None)
             tx.put('tasks',task['id'],task)
             return task
 

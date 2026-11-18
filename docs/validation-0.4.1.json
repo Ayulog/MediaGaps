@@ -1,0 +1,66 @@
+{
+  "version": "0.4.1",
+  "date": "2026-11-16",
+  "environment": "Linux offline; Python 3.12; Node 24.22.1",
+  "backend_tests": {
+    "passed": 170,
+    "failed": 0
+  },
+  "frontend_logic_component_tests": {
+    "passed": 23,
+    "failed": 0
+  },
+  "mounted_vue_dom_scenarios": {
+    "passed": 5,
+    "failed": 0,
+    "fixture_groups": 2590,
+    "real_browser_paint": false
+  },
+  "typecheck": "passed",
+  "vite_build": "passed",
+  "css_scope": "passed",
+  "release_structure": "passed",
+  "benchmark": {
+    "kind": "synthetic_offline",
+    "groups": 2590,
+    "units": 17047,
+    "subscriptions": 370,
+    "v0.4.0": {
+      "groups": 2590,
+      "units": 17047,
+      "subscriptions": 370,
+      "cold_ms": 1158.05,
+      "warm_median_ms": 11.83,
+      "warm_max_ms": 14.94,
+      "restart_ms": 1245.01,
+      "payload_bytes": 2019375,
+      "host_reads_during_restart": 1
+    },
+    "v0.4.1": {
+      "groups": 2590,
+      "units": 17047,
+      "subscriptions": 370,
+      "cold_ms": 416.28,
+      "warm_median_ms": 13.08,
+      "warm_max_ms": 21.95,
+      "restart_ms": 34.74,
+      "payload_bytes": 2019679,
+      "host_reads_during_restart": 0
+    }
+  },
+  "frontend_assets": {
+    "v0.4.0": {
+      "reachable_js_bytes": 304443,
+      "app_js_bytes": 112916,
+      "reachable_files": 9
+    },
+    "v0.4.1": {
+      "reachable_js_bytes": 159384,
+      "app_js_bytes": 75441,
+      "reachable_files": 9
+    }
+  },
+  "windows_live_install": false,
+  "real_subscription_writes": 0,
+  "remote_published": false
+}

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'plugins.v3' / 'mediagaps'
 VERSION = json.loads((ROOT / 'package.v3.json').read_text(encoding='utf-8'))['MediaGaps']['version']
 OUT = ROOT / 'dist'
+OUT.mkdir(exist_ok=True)
 TARGET = OUT / f'MediaGaps-{VERSION}-plugin.zip'
 
 files = []

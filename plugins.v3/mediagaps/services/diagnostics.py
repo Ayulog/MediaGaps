@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from .ledger import utcnow
+from .quick_actions import QuickActionLog
 
 SENSITIVE = re.compile(r'(password|passwd|token|secret|cookie|authorization|api[_-]?key)', re.I)
 
@@ -30,7 +31,10 @@ def _log_tail():
         path = Path(get_runtime_setting('LOG_PATH')) / 'plugins' / 'mediagaps.log'
         if not path.exists():
             return {'path': str(path), 'lines': []}
-        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()[-200:]
+        # Read a bounded tail even after months of operation.
+        with path.open('rb') as handle:
+            handle.seek(max(0, path.stat().st_size - 131072))
+            lines = handle.read(131072).decode('utf-8', errors='replace').splitlines()[-200:]
         lines = ['<redacted>' if SENSITIVE.search(line) else line for line in lines]
         return {'path': str(path), 'lines': lines}
     except Exception as exc:
@@ -59,10 +63,16 @@ def build_bundle(plugin):
         'plugin_version': plugin.plugin_version,
         'host_fingerprint': plugin.fingerprint,
         'startup_error': plugin.startup_error,
+        'startup_timings': getattr(plugin, 'startup_timings', {}),
         'context': getattr(plugin, 'context', {}),
         'config': getattr(plugin, 'config', {}),
         'active': active,
         'poll_state': store.get('state', 'poll_state', {}) if store else {},
+        'scan_retry': store.get('state', 'scan_retry', {}) if store else {},
+        'subscription_snapshot': (getattr(plugin, 'coverage').info(plugin.config.get('mp_overlay_ttl_seconds', 60))
+                                  if getattr(plugin, 'coverage', None) else None),
+        'quick_actions': [QuickActionLog.result(row) for row in QuickActionLog(store).recent(50)] if store else [],
+        'quick_unresolved': store.list_all('quick_target_locks') if store else [],
         'capabilities': plugin.capabilities(),
         'tasks': [_brief_task(t) for t in tasks],
         'plans': [{k: p.get(k) for k in ('id', 'state', 'revision', 'actor', 'scope_id',

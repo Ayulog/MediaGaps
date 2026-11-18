@@ -12,9 +12,9 @@ const config=ref<any>({
 })
 </script>
 <template><section class="mg-config">
-  <h2>MediaGaps 设置</h2><p>V0.10 本地验收版；启用后仍需在全页入口显式开始首次扫描。</p>
+  <h2>MediaGaps 设置</h2><p>0.4.1 个人使用版；启用后在媒体缺口页面点击“首次扫描”。</p>
   <label><input type="checkbox" v-model="config.enabled"> 启用插件</label>
-  <label><input type="checkbox" v-model="config.subscription_enabled"> 允许手动确认后创建订阅（仍需能力门控）</label>
+  <label><input type="checkbox" v-model="config.subscription_enabled"> 允许点击补缺 / 洗版后创建订阅</label>
   <label><input type="checkbox" v-model="config.include_specials"> 包含特别篇 Season 0</label>
   <label><input type="checkbox" v-model="config.poll_incremental"> 启用增量轮询</label>
   <label>时区 <input v-model="config.timezone"></label>
@@ -36,7 +36,7 @@ const config=ref<any>({
   <label>时间片（秒） <input type="number" min="5" max="300" v-model.number="config.time_slice_seconds"></label>
   <label>宿主状态缓存（秒） <input type="number" min="0" max="600" v-model.number="config.mp_overlay_ttl_seconds"></label>
   <label>预检证据时效（分钟） <input type="number" min="5" max="4320" v-model.number="config.recheck_evidence_minutes"></label>
-  <p>订阅创建仍受能力门控；本页不绕过预检、确认和幂等。</p>
+  <p>扫描仅核对库存；只有主动点击补缺或洗版才会创建订阅。</p>
   <button @click="emit('save',config)">保存设置</button><button @click="emit('close')">关闭</button>
 </section></template>
-<style scoped>.mg-config{padding:24px;line-height:1.8}.mg-config label{display:block;margin:8px 0}.mg-config input[type=number]{border:1px solid #888;padding:4px;width:96px}.mg-config input:not([type]){border:1px solid #888;padding:4px;width:220px}.mg-config button{padding:8px 16px;margin-right:12px;border:1px solid #888;border-radius:6px}</style>
+<style scoped>.mg-config{padding:24px;line-height:1.8;background:#f6f8f7;color:#17332b;color-scheme:light}.mg-config h2,.mg-config p,.mg-config label{color:#17332b}.mg-config input{color:#17332b;background:#fff}.mg-config button{color:#17332b;background:#fff}.mg-config label{display:block;margin:8px 0}.mg-config input[type=number]{border:1px solid #888;padding:4px;width:96px}.mg-config input:not([type]){border:1px solid #888;padding:4px;width:220px}.mg-config button{padding:8px 16px;margin-right:12px;border:1px solid #888;border-radius:6px}</style>

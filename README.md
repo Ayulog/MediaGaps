@@ -1,84 +1,90 @@
 # MediaGaps
 
-MoviePilot V3 的 Emby 库存核对插件，按 V0.10 规格开发。面向单个超级用户、单台 Emby，跨库合并 STRM 与本地视频，任一有效版本即拥有。无需 Premiere 或 Webhook。
+MoviePilot V3 的 Emby 库存与媒体缺口插件。面向单个超级用户、单台 Emby，跨库合并 STRM 与本地视频；任一有效版本即视为拥有，无需 Premiere 或 Webhook。
 
-**当前为 0.4.0 个人使用预览版。** 已提供 V3 仓库结构、预构建 Vue 全页、库存读取和领域计算、忽略与待办、计划与确认台账、轮询/对账、元数据缓存、疑点清单和旧报告代清理。本机 MoviePilot 3.2.6、Emby 4.10.2.0 已完成完整库存遍历、TMDB 队列、报告核验和双遍目标复查；普通补缺/洗版流程已按适配层合同开放，真实首次使用结果以 action 台账和诊断包为准。详见 [完整扫描与报告核验](docs/REPORT-VALIDATION.md) 和 [开发状态](docs/STATUS.md)。
+**当前版本：0.4.1，个人使用预览版，`release=false`。** 本版增加组合筛选、双向排序和顶部可展开的高级筛选，并优化重启读报告、订阅状态加载、缓存写入与后台扫描恢复。已完成离线回归、实际 Vue 组件的模拟 DOM 验证和前端构建；本轮未安装到用户的 Windows 宿主，也未执行真实订阅。完整记录见 [0.4.1 进度](docs/PROGRESS-0.4.1.md)、[交接与升级](docs/HANDOVER-0.4.1.md)、[性能记录](docs/PERFORMANCE-0.4.1.md)。旧版现场记录保留为历史证据。
 
-本地开发（未发布）：0.4.0 前端重写为“媒体缺口 / 已忽略 / 扫描与设置”三 Tab，首屏直接展示缺口，支持实时搜索、状态/类型筛选、同剧多季聚合、网格/列表、Shift 多选、批量补缺/洗版/忽略、卡片快捷 MP 订阅/搜索/详情；125 项离线测试、Vue 类型检查、Vite 构建和 CSS 检查通过。前端产物已同步到本机安装目录；线上插件库尚未执行清理。
+## 使用方式
 
-**订阅创建在用户明确确认后开放。** 普通电影补缺、电视剧季级补缺和洗版由适配层合同自动判定；`selected_only`、`frozen_current` 仍单独标记不可用，绝不静默扩大。确认、幂等、目标锁、UNKNOWN 核对和“已检测到匹配订阅≠本次创建”的归因规则已覆盖。
+页面保留“媒体缺口 / 已忽略 / 扫描与设置”三个横向 Tab。**插件内部不设常驻筛选侧栏**：常用搜索、类型和排序位于顶部，“更多筛选”在顶部展开。MoviePilot 原有菜单中的 MediaGaps 入口继续保留。
 
-## 当前能力
+| 功能 | 可选项 |
+|---|---|
+| 类型 | 合集与剧集、电影单片、电影合集、电视剧 |
+| 状态 | 待补缺、全部缺口、已订阅中、含待核实、已完整/可洗版、全部 |
+| 高级筛选 | 有确定缺失、含/无待核实，未订阅/部分覆盖/全部覆盖，年份范围，完整率上下限，确定缺失数量下限，整季缺失/部分缺集 |
+| 排序 | 确定缺失、全部缺口、待核实、完整率、年份、片名自然排序；每项均支持升序与降序 |
+| 展示 | 海报/列表，同剧多季合并，首批 48 项、按需继续加载 |
+| 操作 | 单项/批量补缺、洗版、忽略、恢复忽略；MP 订阅、搜索、详情与已有订阅管理 |
 
-- 侧栏全页入口、库存卡片、季集格、证据、诊断、待办、忽略规则、设置和任务控制。
-- 显式启动只读基线扫描，复用 MP 配置的唯一 Emby 和宿主 TMDB 通道，不另填凭据。
-- 增量轮询（MinDateLastSaved + 重叠窗口）生成脏目标；周期对账每 7 天执行完整两遍复查；静默时段和请求预算可配置。
-- 持久元数据缓存（电影/合集/剧/季 TTL），失败不清空旧成功缓存；旧报告代清理保护规则、待办、计划、动作和 UNKNOWN。
-- 只读疑点清单把身份/编号诊断按根因合并，提供 Item、季集、TMDB 和修正建议，不写回 Emby。
-- STRM、跨库多版本、多个 Series Item、可靠跨集区间归并；身份、编号异常保守降级；IMDb/TVDB 仅通过宿主唯一投影转换为 TMDB，失败保留诊断。
-- 插件专有数据库保存分项库存与同代报告；schema 1→2 迁移保留原数据，读取失败保留旧报告。
-- “复查待核实目标”按全部相关库做两遍一致性读取，并核对权限和库拓扑；证据完整的目标可以判定确定缺口。见 [目标复查说明](docs/TARGET-RECHECK.md)。
-- 订阅计划消费、固定授权、幂等、目标互斥、UNKNOWN 恢复、订阅覆盖 C 和目标级预检已接入；计划绑定 scope/policy 修订，离散选集与冻结当前范围仍标记不可用，不通过 note 伪造进度。
-- 订阅核对可读取宿主完成历史，但历史存在本身不证明本次创建或取消。
-- 设置 PUT、待办 PATCH、诊断类型忽略、版本数按需读取、action 取消未发/只读核对和运行健康页已接入。
+完整率未知时不会当作 0%，未知年份排在有年份项目之后。多季合并后，状态数量、显示数量和全选范围使用同一口径。筛选偏好在浏览器中保留。
 
-尚未完成：真实订阅创建现场 POC 与可信创建归因、精确选集/冻结当前范围宿主合同，以及真实库的报告 P95、预检批次耗时和 Windows 中断恢复验收。合成 10 万 Item 基线见 [性能记录](docs/PERFORMANCE.md)。冷启动会按 25/50/75% 元数据进度发布部分报告；已有完整报告刷新时继续显示旧报告和任务进度。详见 [开发状态](docs/STATUS.md)。
+### 打开与刷新
+
+- 已有报告：先读取本地持久目录和上次成功的订阅状态，宿主订阅查询放在后台。刷新保留现有卡片与筛选；初次目录读取超时后停止等待并提供重试。
+- 首次使用：点击“首次扫描”。页面显示扫描阶段和进度，任务在后台继续，出现部分报告后即可浏览。baseline 成功后衔接一次目标复查任务，确认缺失；失败时按退避策略重试。
+- 启用、重启或打开页面不会自行新建 baseline，不会自动订阅。已有报告的周期任务继续按设置运行。
+- 浏览器支持且有明确用户身份时，异步保留最多 80 个原始组、250 KB、6 小时有效的预览；预览会明确标注并禁用业务操作，完整报告读取成功后恢复。
+
+### 订阅
+
+点击“一键补缺”即按当前目标创建 MP 订阅，无需额外填写媒体信息或进入计划确认页。批量操作每批最多 20 个目标，逐项展示创建、已存在、冲突、失败或结果待核对。结果不明确时停止后续批次并保留记录，不自动重发。
+
+电视剧按季订阅；列出的缺集号用于说明缺口，不代表已实现任意选集下载。`selected_only` 和 `frozen_current` 仍不可用。已有订阅的范围或普通/洗版模式不符时给出明确结果，由用户进入 MP 管理；插件不会自动改写已有订阅。普通补缺显式使用 `best_version=0`，洗版使用 `best_version=1`。
+
+## 后台与数据
+
+- 显式基线扫描、跨库库存并集、季集和合集缺口、忽略规则、诊断、任务控制与旧报告代清理。
+- 增量轮询使用重叠窗口；默认 7 天周期完整复查。暂停、静默时段、分页及请求预算继续生效。
+- 复查时刷新已到期的 TMDB 标题、合集与季清单，即使 Emby 未变化也能发现新增内容。TTL 不会独立触发频繁全库扫描。
+- 元数据失败保留最后成功值并优先单独重试；默认失败间隔从 15 分钟递增至 6 小时，避免同一错误持续驱动全库扫描。
+- 专有数据库 schema 2；本版继续使用既有表，新增记录与索引状态，升级不清空库存、规则或订阅。
+- 扫描、目录缓存、订阅覆盖和一键操作结果均有日志；设置页底部可导出诊断包。
+
+## 安装 / 升级
+
+交付物中的 `MediaGaps-0.4.1-plugin.zip` 包含 `mediagaps/` 和插件索引；`MediaGaps-0.4.1-repository.zip` 包含源码、测试、文档和预构建前端。安装时无需 Node 或 pnpm。
+
+1. 重载前停止插件，保留插件专有数据库与配置备份。
+2. 解压插件包，将 `mediagaps/` 覆盖到 MoviePilot 的 `app/plugins/mediagaps`。上一版交接中的路径为 `C:/Apps/MoviePilot-V3/server/MoviePilot-V3/app/plugins/mediagaps`，实际以当前安装位置为准。
+3. 重载插件，刷新 MediaGaps 页面。若浏览器仍显示 0.4.0，按 `Ctrl+Shift+R` 重新读取前端。
+4. 有旧报告时直接浏览，不需要重新建立基线。只有尚无报告时使用“首次扫描”。
+
+适配目标为 MoviePilot `>=3.2.5,<3.2.7`，本次核对了官方 v3.2.6 订阅合同。真实 Windows 浏览器首屏时间与实际订阅结果不包含在本轮离线验证中。
 
 ## 仓库结构
 
-```text
-plugins.v3/mediagaps/    后端与预构建 dist/assets
-frontend/mediagaps/     Vue / TypeScript 源码与锁文件
-tests/v3/mediagaps/     冻结夹具、服务、权限边界与恢复测试
-docs/                  规格文字、源码核对与开发状态
-scripts/               检查、源码探测与可复现打包
-package.v3.json        V3 插件索引（release=false）
-```
-
-## 上传 GitHub
-
-本地分支为 main，尚未配置远程地址。先在本人 GitHub 创建空仓库，然后在本目录执行（替换实际地址）：
-
-```powershell
-git add .
-git commit -m "feat: add MediaGaps development preview"
-git remote add origin https://github.com/你的账号/你的仓库.git
-git push -u origin main
-```
-
-若已存在初始提交，跳过重复提交。不要勾选 GitHub 的初始化 README。原始 Word、凭据、运行数据库、日志、依赖目录不入库。许可证尚未指定，发布前由项目所有者决定。
-
-## MoviePilot 安装验证
-
-索引暂限定 >=3.2.5,<3.2.7，表示适配目标，不代表完整现场认证。本机 v3.2.6 已通过宿主本地插件仓入口安装预览，未改动宿主源码。
-
-1. 将上传后的 GitHub 仓库地址加入 MoviePilot 插件仓列表，刷新市场，找到 MediaGaps 安装。私有仓库需依宿主支持的访问方式处理。
-2. 在配置页启用插件，刷新宿主页面，在订阅分组找到 MediaGaps。
-3. 检查运行健康，再显式开始扫描。首次不自动扫库、不创建订阅。
-4. 先用小规模媒体库验证 STRM、本地、多版本与跨集样本，再扩大规模。
-
-本地仓流程已实测：设定 → 高级设置 → 实验室 → 本地插件仓库路径，填入本仓库绝对路径，再从插件市场安装。GitHub 远程仓安装流程仍待验证。失败时记录脱敏错误，不把凭据或 STRM 地址放进 GitHub Issue。
-
-升级前停止插件并备份其专有数据；回滚仅还原插件代码及兼容数据，不能删除或撤销 MP 业务订阅。当前数据 schema 为 1；未知 schema 会保留数据并拒绝启动。未决 RUNNING 在恢复时转 UNKNOWN，不重发。
+- `plugins.v3/mediagaps/`：后端与预构建 `dist/assets`。
+- `frontend/mediagaps/`：Vue / TypeScript 源码、锁文件与组件回归。
+- `tests/v3/mediagaps/`：领域、存储、扫描、API、恢复和启动回归。
+- `docs/`：规格、历史证据、0.4.1 变更和验证记录。
+- `scripts/`：发布检查、合成基准和可复现打包。
+- `package.v3.json`：V3 插件索引。
 
 ## 开发与验证
 
-使用 MoviePilot 自带 Python 运行测试，无须为插件增加运行依赖。示例路径按本机环境填写：
+使用 MoviePilot 自带的 Python 环境（SQLAlchemy、FastAPI 等）。前端开发使用 Node 22.18+ 和 pnpm 11.25.0。
 
-```powershell
-& 'C:/Apps/MoviePilot-V3/runtime/venv/Scripts/python.exe' -m unittest discover -s tests/v3/mediagaps -v
-& 'C:/Apps/MoviePilot-V3/runtime/venv/Scripts/python.exe' scripts/check_release.py
-& 'C:/Apps/MoviePilot-V3/runtime/venv/Scripts/python.exe' scripts/package.py
-```
-
-前端开发需要 Node 22+ 和 pnpm 11.25.0，在 frontend/mediagaps 中运行：
-
-```powershell
+```sh
+python -m unittest discover -s tests/v3/mediagaps -p 'test_*.py'
+cd frontend/mediagaps
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm run build
-pnpm run check:css
+pnpm test
+pnpm build
+pnpm check:css
 ```
 
-用户从插件仓安装时使用已提交的前端产物，无需 Node。打包脚本生成的是可上传 GitHub 的仓库归档，不是宿主已验证的 Release 安装包。
+回到仓库根目录：
 
-参考：[V3 开发指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)、[仓库指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Repository_Guide.md)。
+```sh
+python scripts/check_release.py
+python scripts/benchmark_catalog.py
+python scripts/package_plugin.py
+python scripts/package.py
+```
+
+基准可以使用 `--plugin-root` 指向旧版后端，并用 `--emit-fixture` 输出虚构目录给前端 `test:dom --fixture` 验证。模拟 DOM 检查实际 Vue 模板与操作，不是浏览器像素渲染或 Windows 现场测试。
+
+当前未关联远端、未推送 GitHub，也未发布。仓库索引与检查工作流已准备；上传后可将实际仓库地址加入 MoviePilot 插件仓。历史 hashed 前端分块保留，避免已缓存的入口请求旧分块时 404；实际加载依赖由当前 `remoteEntry.js` 决定。
+
+参考：[自动订阅助手](https://github.com/Aqr-K/MoviePilot-Plugins/blob/main/plugins.v3/automaticsubscriptionassistant/README.md)、[MoviePilot V3 开发指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)。

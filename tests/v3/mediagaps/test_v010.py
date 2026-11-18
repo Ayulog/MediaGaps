@@ -187,7 +187,8 @@ class CoverageTests(unittest.TestCase):
         ]
         groups = [{'rows': rows}]
         service.overlay(groups, ttl=60)
-        self.assertEqual([r['covered'] for r in rows], [False, True, True])
+        # MP 3.2.6 _target_episodes: total_episode is the endpoint.
+        self.assertEqual([r['covered'] for r in rows], [False, True, False])
         Reader.rows = [{'media_source': 'themoviedb', 'media_id': '2', 'type': '电视剧',
                         'season': 1, 'state': '已暂停'}]
         service = SubscriptionCoverage(Reader())
