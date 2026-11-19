@@ -9,6 +9,6 @@ export default defineConfig({
     exposes: { './AppPage':'./src/AppPage.vue', './Page':'./src/AppPage.vue', './Config':'./src/Config.vue' },
     shared: { vue: { requiredVersion:false, import:false } },
   })],
-  build: {target:'esnext', outDir:'../../plugins.v3/mediagaps/dist', emptyOutDir:false,
+  build: {target:'esnext', outDir:'../../plugins.v3/mediagaps/dist', emptyOutDir:true,
     cssCodeSplit:true, minify:'esbuild'},
 })

@@ -11,7 +11,7 @@ import ts from 'typescript'
 const source = fs.readFileSync(new URL('../src/AppPage.vue', import.meta.url), 'utf8')
 const descriptor = parse(source).descriptor
 const script = compileScript(descriptor, { id: 'mediagaps-component-test' }).content
-  .replace(/from '(\.\/[^']+)'/g, "from '$1.ts'")
+  .replace(/from '(\.\/[^']+)'/g, (_, p) => (p.endsWith('.vue') || p.endsWith('.ts') ? `from '${p}'` : `from '${p}.ts'`))
 const compiled = ts.transpileModule(script, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const requireFromSource = createRequire(new URL('../src/AppPage.vue', import.meta.url))
 const Vue = requireFromSource('vue')
@@ -22,7 +22,12 @@ function setup({ get, post, manage } = {}) {
     onMounted: () => {}, onUnmounted: fn => unmount.push(fn) }
   const exports = {}
   const context = {
-    exports, require: name => name === 'vue' ? mockedVue : requireFromSource(name),
+    exports,
+    require: name => {
+      if (name === 'vue') return mockedVue
+      if (name.endsWith('.vue')) return { default: {} }
+      return requireFromSource(name)
+    },
     window: { location: { origin: 'https://fixture.invalid' } }, localStorage: { getItem: () => null, setItem() {} },
     console: { info() {}, warn() {}, error() {} }, performance,
     setTimeout: () => 1, clearTimeout() {}, AbortController,
@@ -74,4 +79,29 @@ test('a baseline completing before the first task read still triggers a report r
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(reportReads, 1)
   assert.equal(state.catalog.value.report.generation, 'complete')
+})
+
+test('silent catalog refresh sends etag and keeps existing items when backend returns unchanged', async () => {
+  const paths = []
+  const envelope = result => ({ api_version: 1, code: 'OK', result })
+  const { state } = setup({
+    get: async path => {
+      paths.push(path)
+      if (path.includes('etag=etag-1')) {
+        return envelope({ unchanged: true, etag: 'etag-1', coverage: { status: 'fresh', refresh_pending: false } })
+      }
+      return envelope({
+        etag: 'etag-1',
+        report: { generation: 'g1' },
+        items: [{ key: 'movie:1', title: '测试电影', media_type: 'movie', movies: [] }],
+        coverage: { status: 'stale', refresh_pending: false },
+      })
+    },
+  })
+  await state.refreshCatalog(false)
+  assert.equal(state.catalog.value.items.length, 1)
+  await state.refreshCatalog(true)
+  assert.ok(paths[1].includes('reports/catalog?etag=etag-1'))
+  assert.equal(state.catalog.value.items.length, 1)
+  assert.equal(state.catalog.value.coverage.status, 'fresh')
 })

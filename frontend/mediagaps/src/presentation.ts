@@ -1,4 +1,4 @@
-import type { CatalogItem } from './catalog'
+import type { CatalogItem } from './catalog.ts'
 
 export type PosterSettings = { domain: string; globalCache: boolean }
 const tmdbDomain = 'image.tmdb.org'
@@ -28,10 +28,15 @@ export function mpPosterUrl(source: string, settings: PosterSettings): string {
     '/api/v1/system/img/1?imgurl=' + url + '&cache=true'
 }
 
-export type Artwork = { poster?: string | null; vote_average?: number | null; vote_count?: number | null }
+export type Artwork = {
+  poster?: string | null
+  vote_average?: number | null
+  vote_count?: number | null
+  original_title?: string | null
+}
 export type Presentation = Record<string, Artwork>
 
-/** A mounted 0.4.2 scanner can finish its current report while its page uses MP's native reads. */
+/** A mounted older scanner can finish its current report while its page uses MP's native reads. */
 export async function readHostPresentation(api: any, group: string): Promise<Presentation> {
   const match = /^(movie|collection|tv):([1-9]\d*)(?::\d+)?$/.exec(group)
   if (!match) return {}
@@ -53,7 +58,10 @@ export async function readHostPresentation(api: any, group: string): Promise<Pre
       if (!/^\d+$/.test(mediaId) || (kind !== 'collection' && mediaId !== id)) continue
       const key = (kind === 'tv' ? 'tv:' : 'movie:') + mediaId
       if (!(key in result)) added++
-      result[key] = { poster: row.poster_path, vote_average: row.vote_average, vote_count: row.vote_count }
+      const entry: Artwork = { poster: row.poster_path, vote_average: row.vote_average, vote_count: row.vote_count }
+      const original = row.original_title || row.original_name
+      if (original) entry.original_title = original
+      result[key] = entry
     }
     if (kind !== 'collection' || rows.length < size || !added) return result
   }
@@ -68,9 +76,14 @@ export function withPresentation(groups: CatalogItem[], entries: Presentation): 
     const meta = entries[identity(row)]
     if (!meta) return row
     const reported = row.vote_average != null || row.vote_count != null
-    return { ...row, poster: row.poster || meta.poster,
+    const next: CatalogItem = {
+      ...row,
+      poster: row.poster || meta.poster,
       vote_average: reported ? row.vote_average : meta.vote_average,
-      vote_count: reported ? row.vote_count : meta.vote_count }
+      vote_count: reported ? row.vote_count : meta.vote_count,
+    }
+    if (!row.original_title && meta.original_title) next.original_title = meta.original_title
+    return next
   }
   return groups.map(group => {
     if (group.media_type === 'tv') return fill(group)

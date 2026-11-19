@@ -31,7 +31,6 @@ def _log_tail():
         path = Path(get_runtime_setting('LOG_PATH')) / 'plugins' / 'mediagaps.log'
         if not path.exists():
             return {'path': str(path), 'lines': []}
-        # Read a bounded tail even after months of operation.
         with path.open('rb') as handle:
             handle.seek(max(0, path.stat().st_size - 131072))
             lines = handle.read(131072).decode('utf-8', errors='replace').splitlines()[-200:]
@@ -43,7 +42,8 @@ def _log_tail():
 
 def _brief_task(task):
     return {k: task.get(k) for k in ('id', 'kind', 'state', 'phase', 'generation', 'source_generation',
-        'created_at', 'updated_at', 'requests', 'metadata_done', 'dirty_count', 'code', 'target_key')} | {
+        'created_at', 'updated_at', 'requests', 'metadata_done', 'dirty_count', 'dirty_done', 'code',
+        'target_key', 'library_retries')} | {
         'error_count': len(task.get('errors') or []),
         'metadata_pending': len(task.get('metadata_queue') or []),
         'errors': (task.get('errors') or [])[:10],
@@ -54,9 +54,9 @@ def _brief_task(task):
 def build_bundle(plugin):
     store = plugin.store
     tasks = store.list_all('tasks') if store else []
-    plans = store.list_all('plans') if store else []
-    actions = store.list_all('actions') if store else []
     active = store.get('state', 'active') if store else None
+    notify_state = store.get('state', 'notify_state', {}) if store else {}
+    notify_pending = store.get('state', 'notify_pending', {}) if store else {}
     generated = utcnow()
     return _sanitize({
         'generated_at': generated,
@@ -69,22 +69,18 @@ def build_bundle(plugin):
         'active': active,
         'poll_state': store.get('state', 'poll_state', {}) if store else {},
         'scan_retry': store.get('state', 'scan_retry', {}) if store else {},
+        'notify': {
+            'last_sent_at': (notify_state or {}).get('last_sent_at'),
+            'last_title': (notify_state or {}).get('last_title'),
+            'last_count': (notify_state or {}).get('last_count', 0),
+            'pending_count': len((notify_pending or {}).get('items') or []),
+        },
         'subscription_snapshot': (getattr(plugin, 'coverage').info(plugin.config.get('mp_overlay_ttl_seconds', 60))
                                   if getattr(plugin, 'coverage', None) else None),
         'quick_actions': [QuickActionLog.result(row) for row in QuickActionLog(store).recent(50)] if store else [],
         'quick_unresolved': store.list_all('quick_target_locks') if store else [],
         'capabilities': plugin.capabilities(),
         'tasks': [_brief_task(t) for t in tasks],
-        'plans': [{k: p.get(k) for k in ('id', 'state', 'revision', 'actor', 'scope_id',
-            'scope_revision', 'policy_revision', 'created_at', 'expires_at', 'risk_ids')} |
-            {'item_count': len(p.get('items') or []),
-             'ready': sum(1 for i in (p.get('items') or []) if i.get('status') == 'READY')}
-            for p in plans],
-        'actions': [{k: a.get(k) for k in ('id', 'plan_id', 'state', 'revision', 'actor', 'created_at')} |
-            {'items': [{k: i.get(k) for k in ('target_key', 'state', 'code', 'host_id',
-                'observed_host_ids', 'observed_history_ids', 'updated_at')}
-                for i in (a.get('items') or [])]}
-            for a in actions],
         'diagnostics': (store.get('diagnostics', active['generation'], {'items': []}) if active and store else {}),
         'log': _log_tail(),
     })

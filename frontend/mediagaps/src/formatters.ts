@@ -1,0 +1,181 @@
+import { ratingOf, singleMovieCard, type CatalogItem } from './catalog.ts'
+
+export const STATUS_LABELS: Record<string, string> = {
+  actionable: '待补缺',
+  all_gaps: '全部缺口',
+  covered: '已订阅中',
+  unverified: '含待核实',
+  future: '即将上映',
+  owned: '已完整/可洗版',
+  all: '全部',
+}
+
+export const STATUS_ORDER = ['actionable', 'all_gaps', 'covered', 'unverified', 'future', 'owned', 'all'] as const
+
+export const LABELS: Record<string, string> = {
+  owned: '已拥有', missing: '缺失', unverified: '待核实', future: '未到日期', unknown_date: '日期未知',
+  eligible: '已到日期', READY: '可创建', CREATED: '已创建', SKIPPED_EXISTING: '已存在',
+  QUEUED: '排队中', RUNNING: '处理中', PAUSED: '已暂停', CANCELLED: '已取消',
+  CREATED_OK: '已创建', SUCCEEDED: '已完成', FAILED: '失败', UNKNOWN: '结果待核对', NOT_SENT: '尚未提交',
+  CONFLICT_EXISTING_RANGE: '已有订阅范围不同', CONFLICT_EXISTING_MODE: '已有订阅模式不同',
+}
+
+export const IGNORE_KIND_LABELS: Record<string, string> = {
+  all: '全部类型',
+  collection: '合集/电影',
+  season: '整季',
+  unit: '单项/单集',
+  title: '整部作品',
+  diagnostic: '诊断类型',
+}
+
+export function ratingLabel(card: CatalogItem): string {
+  const rating = ratingOf(card)
+  if (rating == null) return '暂无评分'
+  return (card.movies?.length > 1 ? 'TMDB 最高 ' : 'TMDB ') + rating.toFixed(1)
+}
+
+export function seasonLabel(item: CatalogItem): string {
+  return item.season === null || item.season === undefined ? '' : `第 ${item.season} 季`
+}
+
+export function episodeRanges(values: number[]): string {
+  const nums = Array.from(new Set((values || []).map(Number).filter(n => Number.isFinite(n)))).sort((a, b) => a - b)
+  if (!nums.length) return ''
+  const parts: string[] = []
+  let start = nums[0]
+  let previous = nums[0]
+  const push = (a: number, b: number) => parts.push(a === b ? `E${String(a).padStart(2, '0')}` : `E${String(a).padStart(2, '0')}-E${String(b).padStart(2, '0')}`)
+  for (const n of nums.slice(1)) {
+    if (n === previous + 1) { previous = n; continue }
+    push(start, previous); start = n; previous = n
+  }
+  push(start, previous)
+  return parts.join(', ')
+}
+
+export function missingText(item: CatalogItem): string {
+  if (item.isTvGroup) {
+    const parts = (item.seasons || []).filter((season: CatalogItem) => (season.summary?.missing || 0) + (season.summary?.unverified || 0) > 0).slice(0, 4).map((season: CatalogItem) => {
+      const bits = []
+      if (season.summary?.missing) bits.push(`缺${season.summary.missing}`)
+      if (season.summary?.unverified) bits.push(`待核实${season.summary.unverified}`)
+      return `S${String(season.season ?? 0).padStart(2, '0')} ${bits.join('/')}`
+    })
+    if (parts.length) return `${parts.join(' · ')}${item.seasons?.length > 4 ? ' · 更多见详情' : ''}`
+    if (item.summary?.future) return `${item.seasons?.length || 0} 季 · 另有 ${item.summary.future} 集即将播出`
+    return `${item.seasons?.length || 0} 季，暂无合格缺口`
+  }
+  if (item.media_type === 'tv') {
+    const missing = item.missing_episodes || []
+    const unverified = item.unverified_episodes || []
+    const future = item.future_episodes || []
+    if (!missing.length && !unverified.length) {
+      if (future.length) return `未播 ${future.length} 集：${episodeRanges(future)}`
+      return item.summary?.unverified ? '含未确认条目' : '本季已完整'
+    }
+    const parts: string[] = []
+    if (missing.length) parts.push(`缺 ${missing.length} 集：${episodeRanges(missing)}`)
+    if (unverified.length) parts.push(`待核实 ${unverified.length} 集：${episodeRanges(unverified)}`)
+    if (future.length) parts.push(`未播 ${future.length} 集`)
+    return parts.join(' · ')
+  }
+  if (item.isMovieUnit) {
+    const stateText = item.eligibility === 'future'
+      ? `即将上映${item.date ? ' · ' + item.date : ''}`
+      : (LABELS[item.inventory_state] || item.inventory_state)
+    return `${stateText}${item.collection_title ? ' · ' + item.collection_title : ''}`
+  }
+  const missing = (item.movies || []).filter((movie: any) => movie.inventory_state !== 'owned' && !movie.ignored && movie.eligibility === 'eligible')
+  if (!missing.length) {
+    const future = (item.movies || []).filter((movie: any) => !movie.ignored && movie.eligibility === 'future')
+    if (future.length) {
+      const names = future.slice(0, 2).map((movie: any) => `《${movie.title}》${movie.date ? `(${movie.date})` : movie.year ? `(${movie.year})` : ''}`)
+      return `即将上映：${names.join('、')}${future.length > 2 ? ` 等 ${future.length} 部` : ''}`
+    }
+    return `已拥有 ${item.summary?.owned || 0} / 应有 ${item.summary?.expected || 0}`
+  }
+  const names = missing.slice(0, 3).map((movie: any) => `《${movie.title}》${movie.year ? `(${movie.year})` : ''}`)
+  return `缺：${names.join('、')}${missing.length > 3 ? ` 等 ${missing.length} 部` : ''}`
+}
+
+export function seasonTags(item: CatalogItem) {
+  if (!item.isTvGroup) return []
+  return (item.seasons || []).slice(0, 8).map((season: CatalogItem) => ({
+    key: season.key,
+    label: `S${String(season.season ?? 0).padStart(2, '0')}`,
+    missing: season.summary?.missing || 0,
+    unverified: season.summary?.unverified || 0,
+    future: season.summary?.future || 0,
+  }))
+}
+
+export function singleTargetMovie(card: CatalogItem): CatalogItem | null {
+  if (card.media_type !== 'movie' || card.isMovieUnit) return null
+  const movies = card.movies || []
+  const actionableIds = new Set((card.actionable_targets || []).map((t: CatalogItem) => String(t.media_id)))
+  const actionableMovies = movies.filter((m: CatalogItem) => actionableIds.has(String(m.media_id)))
+  if (actionableMovies.length === 1) return singleMovieCard(actionableMovies[0])
+  const missingMovies = movies.filter((m: CatalogItem) => m.inventory_state !== 'owned' && !m.ignored && m.eligibility === 'eligible')
+  if (missingMovies.length === 1) return singleMovieCard(missingMovies[0])
+  if (movies.length === 1) return singleMovieCard(movies[0])
+  return null
+}
+
+export function taskKindLabel(kind: string): string {
+  const map: Record<string, string> = {
+    baseline: '首次扫描',
+    poll: '增量轮询',
+    dirty_refresh: '局部增量刷新',
+    target_refresh: '缺口复查',
+    reconcile: '全库复查',
+  }
+  return map[kind] || kind || '扫描任务'
+}
+
+export function taskPhase(task: any): string {
+  const phases: Record<string, string> = {
+    discover: '准备读取', libraries: '读取媒体库', inventory: '读取库存',
+    identity_queue: '准备身份核对', identity: '核对作品身份', index: '整理作品索引', metadata: '补全媒体信息',
+    rebuild_index: '更新库存索引', rebuild_groups: '重算缺口', publish: '生成报告', changed: '读取变更',
+    dirty_apply: '更新变更目标',
+    recheck_server: '核对服务器', recheck_access: '核对读取范围', recheck_libraries: '核对媒体库',
+    recheck_inventory: '复查库存', recheck_between: '准备第二遍复查', recheck_final_server: '核验服务器',
+    recheck_final_access: '核验读取范围', recheck_final_libraries: '核验媒体库', done: '已完成',
+  }
+  return phases[task?.phase] || task?.phase || LABELS[task?.state] || ''
+}
+
+export function taskProgress(task: any): string {
+  if (task.phase === 'metadata') return `已完成 ${task.metadata_done || 0}，待处理 ${task.metadata_pending ?? (task.metadata_queue || []).length}`
+  if (task.phase === 'dirty_apply') return `已处理 ${task.dirty_done || 0} / ${task.dirty_count || 0} 个变更`
+  if (task.total != null) {
+    const retry = task.library_retries ? ` · 库重试 ${task.library_retries}` : ''
+    return `当前库 ${task.offset || 0} / ${task.total}${retry}`
+  }
+  if (task.phase === 'identity') return `已核对 ${task.identity_done || 0} 个目标`
+  return task.pass_number ? `第 ${task.pass_number} 遍` : ''
+}
+
+export function subscriptionStateLabel(state: unknown): string {
+  const key = String(state || '').trim().toUpperCase()
+  const map: Record<string, string> = {
+    R: '订阅中', N: '新建', P: '等待中', S: '已暂停',
+  }
+  return map[key] || (key || '未知')
+}
+
+export function subscriptionRangeText(sub: CatalogItem): string {
+  if (!sub) return ''
+  const parts: string[] = []
+  if (sub.season != null) parts.push(`S${String(sub.season).padStart(2, '0')}`)
+  if (sub.start_episode != null || sub.total_episode != null) {
+    const start = sub.start_episode ?? 1
+    const end = sub.total_episode != null ? `E${String(sub.total_episode).padStart(2, '0')}` : '末集'
+    parts.push(`E${String(start).padStart(2, '0')}–${end}`)
+  } else if (sub.season != null) {
+    parts.push('整季')
+  }
+  if (sub.episode_group) parts.push(`剧集组 ${sub.episode_group}`)
+  return parts.join(' · ')
+}

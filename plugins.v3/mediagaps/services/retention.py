@@ -1,13 +1,14 @@
 """Explicit, conservative removal of old report generations.
 
-Only generation-scoped, reproducible records are eligible.  Current report,
-user rules, todos, tracked targets, plans, actions, idempotency and locks are
+Only generation-scoped, reproducible records are eligible. Current report,
+user rules, tracked targets, quick actions, idempotency and locks are
 never selected by the data prefix list below.
 """
 from datetime import datetime, timezone, timedelta
+import time
 from ..domain.models import DomainError
 
-DATA_PREFIXES = ('groups:', 'items:', 'title_items:', 'recheck_seen:', 'recheck_first:')
+DATA_PREFIXES = ('groups:', 'items:', 'title_items:', 'recheck_seen:', 'recheck_first:', 'recheck_second:')
 REPORT_KINDS = {'baseline', 'target_refresh', 'report_rebuild', 'metadata_retry', 'proof_withdrawal'}
 
 
@@ -15,7 +16,9 @@ def _generation(namespace):
     for prefix in DATA_PREFIXES:
         if namespace.startswith(prefix):
             rest = namespace[len(prefix):]
-            return rest.split(':', 1)[0] if prefix == 'recheck_seen:' else rest
+            if prefix in ('recheck_seen:', 'recheck_first:', 'recheck_second:'):
+                return rest.split(':', 1)[0]
+            return rest
     return None
 
 
@@ -36,7 +39,6 @@ def cleanup_generations(store, keep=5, vacuum=True):
                 successful.setdefault(task['generation'], task)
         ordered = sorted(successful.values(), key=lambda t: t.get('created_at') or '', reverse=True)
         keep_generations = []
-        # The active report is always first; older successful reports fill the rest.
         candidates = [{'generation': active['generation']}] + ordered
         for task in candidates:
             generation = task['generation']
@@ -54,23 +56,20 @@ def cleanup_generations(store, keep=5, vacuum=True):
             inventory = (task or {}).get('inventory_generation', generation)
             if inventory:
                 keep_inventories.add(inventory)
-            source = (task or {}).get('inventory_generation')
-            if source:
-                keep_inventories.add(source)
         protected.update(keep_inventories)
+        inv_prefixes = ('items:', 'title_items:', 'recheck_seen:', 'recheck_first:', 'recheck_second:')
         deleted_namespaces, deleted_generations, deleted_records = [], set(), 0
         for namespace in list(tx.namespaces()):
             generation = _generation(namespace)
             if not generation or not namespace.startswith(DATA_PREFIXES):
                 continue
-            required = keep_inventories if namespace.startswith(('items:', 'title_items:', 'recheck_seen:', 'recheck_first:')) else keep_generations
+            required = keep_inventories if namespace.startswith(inv_prefixes) else keep_generations
             if generation in required:
                 continue
             deleted_records += tx.count_namespace(namespace)
             tx.delete_namespace(namespace)
             deleted_namespaces.append(namespace)
             deleted_generations.add(generation)
-        # Diagnostics share one namespace and use the generation as the key.
         for generation in tx.keys('diagnostics'):
             if generation in keep_generations:
                 continue
@@ -79,7 +78,7 @@ def cleanup_generations(store, keep=5, vacuum=True):
             deleted_namespaces.append('diagnostics:' + generation)
             deleted_generations.add(generation)
         kept_namespaces = sorted(ns for ns in tx.namespaces()
-                                 if _generation(ns) in (keep_inventories if ns.startswith(('items:', 'title_items:', 'recheck_seen:', 'recheck_first:')) else keep_generations))
+                                 if _generation(ns) in (keep_inventories if ns.startswith(inv_prefixes) else keep_generations))
         kept_namespaces += ['diagnostics:' + generation for generation in tx.keys('diagnostics') if generation in keep_generations]
         result = {
             'keep_generations': keep_generations,
@@ -95,19 +94,33 @@ def cleanup_generations(store, keep=5, vacuum=True):
     try:
         result['vacuumed'] = store.vacuum()
     except Exception:
-        # Deletion has already committed; a busy database must not turn it into
-        # a reported failure or trigger a retry.
         result['vacuumed'] = False
     return result
 
 
 def cleanup_idempotency(store, keep_days=7):
-    """Remove expired idempotency keys, never unresolved actions."""
+    """Remove expired idempotency keys (quick and legacy), never unresolved records."""
     if type(keep_days) is not int or not 1 <= keep_days <= 90:
         raise DomainError('INVALID_RANGE')
-    cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=keep_days)
+    cutoff_epoch = time.time() - keep_days * 86400
     removed = 0
     with store.transaction() as tx:
+        # Clean quick_idempotency protecting locked/running batches
+        locked_batches = {lock.get('batch_id') for lock in tx.list_all('quick_target_locks') if lock.get('batch_id')}
+        for key in tx.keys('quick_idempotency'):
+            record = tx.get('quick_idempotency', key) or {}
+            if record.get('created_epoch', 0) >= cutoff_epoch:
+                continue
+            batch_id = record.get('batch_id')
+            if batch_id in locked_batches:
+                continue
+            batch = tx.get('quick_actions', batch_id) if batch_id else None
+            if batch and (batch.get('state') in ('RUNNING', 'UNKNOWN')):
+                continue
+            tx.remove('quick_idempotency', key)
+            removed += 1
+        # Safely clean any legacy idempotency keys left from 0.4.x
         for key in tx.keys('idempotency'):
             record = tx.get('idempotency', key) or {}
             created = record.get('created_at')
@@ -117,7 +130,7 @@ def cleanup_idempotency(store, keep_days=7):
                     when = when.replace(tzinfo=timezone.utc)
             except (TypeError, ValueError):
                 continue
-            if when >= cutoff:
+            if when >= cutoff_dt:
                 continue
             action = tx.get('actions', record.get('action_id'))
             if action and (action.get('state') in ('QUEUED', 'RUNNING', 'RECONCILING') or

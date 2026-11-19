@@ -1,4 +1,4 @@
-"""Periodic scan selection: incremental poll plus rotation reconcile."""
+"""Periodic scan selection: incremental poll, fast dirty refresh, plus rotation reconcile."""
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -6,7 +6,13 @@ from .ledger import utcnow
 
 
 def _retry_family(kind):
-    return 'poll' if kind == 'poll' else ('metadata' if kind == 'metadata_retry' else 'reconcile')
+    if kind == 'poll':
+        return 'poll'
+    if kind == 'metadata_retry':
+        return 'metadata'
+    if kind == 'dirty_refresh':
+        return 'dirty'
+    return 'reconcile'
 
 
 def _set_retry(retries, family, config, code, task_id=None):
@@ -36,7 +42,7 @@ def record_scan_result(store, config, task):
         elif task.get('state') == 'SUCCEEDED':
             if family != 'metadata':
                 retries.pop(family, None)
-            if task.get('kind') != 'poll':
+            if task.get('kind') not in ('poll', 'dirty_refresh'):
                 work_errors = [error for error in task.get('errors', [])
                                if isinstance(error.get('work'), dict)]
                 if work_errors:
@@ -48,8 +54,6 @@ def record_scan_result(store, config, task):
                     poll_state.pop('metadata_retry_task_id', None)
                     poll_state.pop('next_metadata_retry_at', None)
                 if task.get('kind') in ('baseline', 'metadata_retry') and not work_errors:
-                    # The user already requested this scan. Complete its initial
-                    # absence check once in the background; never create a subscription.
                     tx.put('state', 'reconcile_required', {'required': True,
                         'reason': 'BASELINE_RECHECK_REQUIRED' if task['kind'] == 'baseline'
                                   else 'METADATA_RECOVERED_RECHECK'})
@@ -97,14 +101,14 @@ class ScanScheduler:
             return None
         now = datetime.now(timezone.utc)
         retries = self.store.get('state', 'scan_retry', {}) or {}
+
         def ready(family):
             retry_at = _parse((retries.get(family) or {}).get('retry_at'))
             return retry_at is None or now >= retry_at
+
         poll_state = self.store.get('state', 'poll_state', {}) or {}
         authoritative = self.store.get('state', 'reconcile_required', {}) or {}
-        if (authoritative.get('required')):
-            # 0.4.0 persisted this flag for metadata-only failures. Migrate its
-            # meaning to a bounded metadata retry instead of another full scan.
+        if authoritative.get('required'):
             if authoritative.get('reason') == 'TARGET_REFRESH_METADATA_PENDING':
                 active_task = next((task for task in tasks
                                     if task.get('generation') == active['generation']), None)
@@ -130,9 +134,10 @@ class ScanScheduler:
             if ready('metadata') and (next_metadata is None or now >= next_metadata):
                 return 'metadata_retry'
         if self.store.list('dirty', 1):
-            last_dirty = _parse(poll_state.get('last_dirty_recheck_attempt'))
-            if ready('reconcile') and (last_dirty is None or now - last_dirty >= timedelta(minutes=self.config['poll_minutes'])):
-                return 'recheck'
+            # Incremental dirty targets run fast localized refresh instead of full two-pass scan.
+            last_dirty = _parse(poll_state.get('last_dirty_refresh_attempt'))
+            if ready('dirty') and (last_dirty is None or now - last_dirty >= timedelta(seconds=30)):
+                return 'dirty_refresh'
         if self.config.get('poll_incremental'):
             poll_times = [value for value in (_parse(poll_state.get('last_poll_at')),
                           _parse(poll_state.get('last_poll_attempt'))) if value is not None]
@@ -148,6 +153,12 @@ class ScanScheduler:
             tx.put('state', 'poll_state', state)
 
     def start_due(self):
+        notifier = getattr(self.scanner, 'notifier', None)
+        if notifier is not None:
+            try:
+                notifier.flush_pending()
+            except Exception:
+                pass
         kind = self.due()
         try:
             return self._start(kind)
@@ -168,11 +179,11 @@ class ScanScheduler:
             if not task:
                 return None
             return self.scanner.retry_metadata(task['id'])
-        if kind in ('reconcile', 'recheck'):
-            if kind == 'reconcile':
-                self._mark('last_reconcile_attempt')
-            else:
-                self._mark('last_dirty_recheck_attempt')
+        if kind == 'dirty_refresh':
+            self._mark('last_dirty_refresh_attempt')
+            return self.scanner.start('dirty_refresh')
+        if kind == 'reconcile':
+            self._mark('last_reconcile_attempt')
             return self.scanner.start('target_refresh')
         if kind == 'poll':
             active = self.store.get('state', 'active')

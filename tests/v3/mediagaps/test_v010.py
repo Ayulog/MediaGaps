@@ -1,5 +1,4 @@
 import unittest
-from datetime import timedelta
 
 import bootstrap
 import test_recovery as fixtures
@@ -44,7 +43,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(cache.get('title:themoviedb:movie:1'), {'id': 1})
         clock[0] = 1011
         self.assertIsNone(cache.get('title:themoviedb:movie:1'))
-        # Expired values remain as a last-known-good fallback.
         self.assertEqual(cache.get_record('title:themoviedb:movie:1')['value'], {'id': 1})
         self.assertEqual(cache.stats()['total'], 1)
         self.assertEqual(cache.stats()['expired'], 1)
@@ -71,16 +69,16 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(cache.get('b'), {'id': 2})
 
     def test_stale_metadata_is_used_only_with_marker(self):
-        from mediagaps.services.scanning import ScanService
-        from mediagaps.config import DEFAULTS
         scanner = ScanService(self.store, lambda: None, lambda: None, dict(DEFAULTS), self.context)
         scanner.cache.put('title:themoviedb:movie:1', {'id': 1, 'title': 'old'}, 10)
         with self.store.transaction() as tx:
             record = tx.get(scanner.cache.NS, 'title:themoviedb:movie:1')
             record['expires_at'] = 0
             tx.put(scanner.cache.NS, 'title:themoviedb:movie:1', record)
+
         class Broken:
-            def title(self, *a, **k): raise Exception('upstream down')
+            def title(self, *a, **k):
+                raise Exception('upstream down')
         work = {'kind': 'title', 'key': 'themoviedb:movie:1'}
         data = scanner._metadata_value(work, 'title:themoviedb:movie:1', 10,
                                        lambda: Broken().title())
@@ -113,15 +111,16 @@ class PollTests(unittest.TestCase):
         task = scanner.start('poll', since='2026-11-12T00:00:00+00:00')
         for _ in range(20):
             current = self.store.get('tasks', task['id'])
-            if current['state'] in ('SUCCEEDED', 'FAILED', 'CANCELLED'): break
+            if current['state'] in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
+                break
             current['not_before'] = 0
-            with self.store.transaction() as tx: tx.put('tasks', task['id'], current)
+            with self.store.transaction() as tx:
+                tx.put('tasks', task['id'], current)
             scanner.tick()
         result = self.store.get('tasks', task['id'])
         self.assertEqual(result['state'], 'SUCCEEDED')
         self.assertEqual(len(self.store.list('dirty')), 1)
         self.assertEqual(self.store.get('state', 'poll_state')['dirty_pending'], 1)
-
 
     def test_poll_duplicate_item_does_not_advance_watermark(self):
         class Emby:
@@ -139,9 +138,11 @@ class PollTests(unittest.TestCase):
         task = scanner.start('poll', since='2026-11-12T00:00:00+00:00')
         for _ in range(20):
             current = self.store.get('tasks', task['id'])
-            if current['state'] in ('SUCCEEDED', 'FAILED', 'CANCELLED'): break
+            if current['state'] in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
+                break
             current['not_before'] = 0
-            with self.store.transaction() as tx: tx.put('tasks', task['id'], current)
+            with self.store.transaction() as tx:
+                tx.put('tasks', task['id'], current)
             scanner.tick()
         result = self.store.get('tasks', task['id'])
         self.assertEqual(result['state'], 'FAILED')
@@ -187,7 +188,6 @@ class CoverageTests(unittest.TestCase):
         ]
         groups = [{'rows': rows}]
         service.overlay(groups, ttl=60)
-        # MP 3.2.6 _target_episodes: total_episode is the endpoint.
         self.assertEqual([r['covered'] for r in rows], [False, True, False])
         Reader.rows = [{'media_source': 'themoviedb', 'media_id': '2', 'type': '电视剧',
                         'season': 1, 'state': '已暂停'}]
@@ -198,15 +198,15 @@ class CoverageTests(unittest.TestCase):
 
     def test_idempotency_cleanup_preserves_unknown_and_new(self):
         with self.store.transaction() as tx:
-            tx.put('actions', 'done', {'state': 'COMPLETED', 'items': []})
-            tx.put('actions', 'unknown', {'state': 'RECONCILING', 'items': [{'state': 'UNKNOWN'}]})
-            tx.put('idempotency', 'old', {'action_id': 'done', 'created_at': '2020-01-01T00:00:00+00:00'})
-            tx.put('idempotency', 'unknown', {'action_id': 'unknown', 'created_at': '2020-01-01T00:00:00+00:00'})
-            tx.put('idempotency', 'new', {'action_id': 'done', 'created_at': utcnow()})
+            tx.put('quick_actions', 'done', {'state': 'FINISHED', 'items': []})
+            tx.put('quick_actions', 'unknown', {'state': 'UNKNOWN', 'items': []})
+            tx.put('quick_idempotency', 'old', {'batch_id': 'done', 'created_epoch': 100})
+            tx.put('quick_idempotency', 'unknown', {'batch_id': 'unknown', 'created_epoch': 100})
+            tx.put('quick_idempotency', 'new', {'batch_id': 'done', 'created_epoch': 9999999999})
         self.assertEqual(cleanup_idempotency(self.store, 7), 1)
-        self.assertIsNone(self.store.get('idempotency', 'old'))
-        self.assertIsNotNone(self.store.get('idempotency', 'unknown'))
-        self.assertIsNotNone(self.store.get('idempotency', 'new'))
+        self.assertIsNone(self.store.get('quick_idempotency', 'old'))
+        self.assertIsNotNone(self.store.get('quick_idempotency', 'unknown'))
+        self.assertIsNotNone(self.store.get('quick_idempotency', 'new'))
 
 
 class SchedulerTests(unittest.TestCase):
@@ -228,14 +228,13 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(task['partial_stage'], 1)
         generation = active['generation']
         self.assertEqual(len(self.store.list('groups:' + generation)), 1)
-        # An existing complete report is not replaced by a partial one.
         with self.store.transaction() as tx:
             tx.put('state', 'active', {'generation': 'full', 'metadata_complete': True})
         task2 = dict(task, metadata_done=50, partial_stage=1, metadata_queue=[{}] * 50)
         scanner._maybe_publish_partial(task2)
         self.assertEqual(self.store.get('state', 'active')['generation'], 'full')
 
-    def test_dirty_queue_triggers_recheck(self):
+    def test_dirty_queue_triggers_fast_dirty_refresh(self):
         class Scanner:
             def __init__(self, store):
                 self.store, self.started, self.config = store, [], dict(DEFAULTS)
@@ -248,9 +247,9 @@ class SchedulerTests(unittest.TestCase):
             tx.put('dirty', 'themoviedb:movie:1', {'target': 'themoviedb:movie:1', 'revision': 1})
         scanner = Scanner(self.store)
         scheduler = ScanScheduler(scanner)
-        self.assertEqual(scheduler.due(), 'recheck')
-        self.assertEqual(scheduler.start_due()['kind'], 'target_refresh')
-        self.assertEqual(scanner.started, ['target_refresh'])
+        self.assertEqual(scheduler.due(), 'dirty_refresh')
+        self.assertEqual(scheduler.start_due()['kind'], 'dirty_refresh')
+        self.assertEqual(scanner.started, ['dirty_refresh'])
 
 
 class DiagnosticBundleTests(unittest.TestCase):
@@ -264,14 +263,14 @@ class DiagnosticBundleTests(unittest.TestCase):
             tx.put('state', 'active', {'generation': 'g'})
             tx.put('tasks', 't', {'id': 't', 'state': 'FAILED', 'kind': 'baseline',
                                   'generation': 'g', 'errors': [{'code': 'X'}]})
-        plugin = SimpleNamespace(store=self.store, plugin_version='0.0.test', fingerprint='f',
+        plugin = SimpleNamespace(store=self.store, plugin_version='0.5.0', fingerprint='f',
                                  startup_error=None, context={'scope_id': 's'},
                                  config={'subscription_enabled': False, 'password': 'secret'},
                                  capabilities=lambda: {'read_inventory': {'status': 'verified'}})
         bundle = build_bundle(plugin)
         self.assertEqual(bundle['config']['password'], '<redacted>')
         self.assertEqual(bundle['tasks'][0]['error_count'], 1)
-        self.assertEqual(bundle['plugin_version'], '0.0.test')
+        self.assertEqual(bundle['plugin_version'], '0.5.0')
 
 
 class IdentityConversionTests(unittest.TestCase):
@@ -292,13 +291,16 @@ class IdentityConversionTests(unittest.TestCase):
             def title(self, media_type, media_id, season=None):
                 return {'id': 101, 'title': 'Fixture', 'release_date': '2020-01-01'}
         scanner = ScanService(self.store, lambda: Emby(), lambda: Metadata(), dict(DEFAULTS), self.context)
-        with self.store.transaction() as tx: tx.put('state', 'context', self.context)
+        with self.store.transaction() as tx:
+            tx.put('state', 'context', self.context)
         task = scanner.start()
         for _ in range(30):
             current = self.store.get('tasks', task['id'])
-            if current['state'] in ('SUCCEEDED', 'FAILED', 'CANCELLED'): break
+            if current['state'] in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
+                break
             current['not_before'] = 0
-            with self.store.transaction() as tx: tx.put('tasks', task['id'], current)
+            with self.store.transaction() as tx:
+                tx.put('tasks', task['id'], current)
             scanner.tick()
         result = self.store.get('tasks', task['id'])
         self.assertEqual(result['state'], 'SUCCEEDED')
@@ -314,29 +316,32 @@ class TargetRefreshTests(unittest.TestCase):
     def seed(self):
         with self.store.transaction() as tx:
             tx.put('state', 'active', {'generation': 'g', 'inventory_generation': 'g',
-                'coverage': 'complete', 'metadata_complete': False,
+                'catalog_revision': 0, 'coverage': 'complete', 'metadata_complete': False,
                 'server': {'id': 'srv', 'version': '4.10.2.0'}, 'libraries': []})
-            tx.put('groups:g', 'group', {'key': 'group', 'rows': [{
+            tx.put('groups:g', 'movie:1', {'key': 'movie:1', 'title': 'Movie 1', 'rows': [{
                 'key': 'themoviedb:movie:1', 'media_source': 'themoviedb', 'media_type': 'movie',
                 'media_id': '1', 'season': None, 'episode': None, 'inventory_state': 'missing',
                 'eligibility': 'eligible', 'diagnostic_codes': [],
                 'absence_evidence': {'observed_at': utcnow()}}]})
             tx.put('diagnostics', 'g', {'items': []})
 
-    def test_positive_refresh_patches_new_copy(self):
+    def test_positive_refresh_patches_in_place_without_copying_generation(self):
         self.seed()
         class Emby:
             def target_items(self, server_id, target, series_ids=()):
                 return [{'Id': '9', 'Type': 'Movie', 'ProviderIds': {'Tmdb': '1'},
-                         'server_id': 'srv', 'library_ids': [], 'IsFolder': False,
+                         'server_id': 'srv', 'library_ids': ['lib1'], 'IsFolder': False,
                          'LocationType': 'FileSystem'}]
         service = TargetRefresh(self.store, lambda: Emby(), self.context)
         result = service.refresh('themoviedb:movie:1')
         self.assertEqual(result['status'], 'OWNED')
+        self.assertEqual(result['patched'], 1)
         active = self.store.get('state', 'active')
-        self.assertNotEqual(active['generation'], 'g')
-        group = self.store.get('groups:' + active['generation'], 'group')
+        self.assertEqual(active['generation'], 'g')
+        self.assertEqual(active['catalog_revision'], 1)
+        group = self.store.get('groups:g', 'movie:1')
         self.assertEqual(group['rows'][0]['inventory_state'], 'owned')
+        self.assertEqual(group['library_ids'], ['lib1'])
 
     def test_no_fresh_copy_leaves_report_unchanged(self):
         self.seed()
@@ -346,6 +351,7 @@ class TargetRefreshTests(unittest.TestCase):
         result = service.refresh('themoviedb:movie:1')
         self.assertEqual(result['status'], 'UNCHANGED')
         self.assertEqual(self.store.get('state', 'active')['generation'], 'g')
+        self.assertEqual(self.store.get('state', 'active')['catalog_revision'], 0)
 
 
 if __name__ == '__main__':

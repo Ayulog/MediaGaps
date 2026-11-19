@@ -3,17 +3,21 @@ from .domain.models import DomainError
 
 DEFAULTS = {
     'enabled': False, 'subscription_enabled': True, 'include_specials': False,
+    'emby_server': '', 'excluded_libraries': [], 'notify_new_gaps': False,
     'timezone': 'Asia/Shanghai', 'movie_buffer_days': 1, 'tv_buffer_days': 1,
     'emby_page_size': 200, 'emby_rpm': 60, 'tmdb_rpm': 30, 'tmdb_concurrency': 2,
     'poll_minutes': 15, 'poll_overlap_minutes': 5, 'reconcile_cycle_days': 7,
     'poll_incremental': True, 'quiet_hours': '',
     'cache_size_mib': 256, 'keep_generations': 5,
-    'plan_ttl_seconds': 120, 'idempotency_keep_days': 7,
+    'idempotency_keep_days': 7,
     'multi_episode_limit': 100, 'time_slice_seconds': 30,
-    'mp_overlay_ttl_seconds': 60, 'recheck_evidence_minutes': 3 * 24 * 60,
+    'mp_overlay_ttl_seconds': 60,
 }
 
-BOOL_KEYS = ('enabled', 'subscription_enabled', 'include_specials', 'poll_incremental')
+# Settings retired in 0.5.0; tolerated on upgrade so saved 0.4.x configs load cleanly.
+LEGACY_IGNORED_KEYS = frozenset(('plan_ttl_seconds', 'recheck_evidence_minutes'))
+
+BOOL_KEYS = ('enabled', 'subscription_enabled', 'include_specials', 'poll_incremental', 'notify_new_gaps')
 LIMITS = {
     'movie_buffer_days': (0, 30), 'tv_buffer_days': (0, 30),
     'emby_page_size': (100, 500), 'emby_rpm': (1, 60),
@@ -21,9 +25,9 @@ LIMITS = {
     'poll_minutes': (5, 1440), 'poll_overlap_minutes': (0, 120),
     'reconcile_cycle_days': (1, 30),
     'cache_size_mib': (16, 1024), 'keep_generations': (2, 10),
-    'plan_ttl_seconds': (30, 3600), 'idempotency_keep_days': (1, 90),
+    'idempotency_keep_days': (1, 90),
     'multi_episode_limit': (1, 500), 'time_slice_seconds': (5, 300),
-    'mp_overlay_ttl_seconds': (0, 600), 'recheck_evidence_minutes': (5, 4320),
+    'mp_overlay_ttl_seconds': (0, 600),
 }
 
 
@@ -42,15 +46,24 @@ def _valid_quiet_hours(value):
 
 
 def validate_config(value):
-    if not isinstance(value, dict) or set(value) - set(DEFAULTS):
+    if not isinstance(value, dict) or set(value) - set(DEFAULTS) - LEGACY_IGNORED_KEYS:
         raise DomainError('INVALID_SETTINGS')
-    result = dict(DEFAULTS, **value)
+    cleaned = {k: v for k, v in value.items() if k in DEFAULTS}
+    result = dict(DEFAULTS, **cleaned)
     for key in BOOL_KEYS:
         if type(result[key]) is not bool:
             raise DomainError('INVALID_SETTINGS')
     for key, (lo, hi) in LIMITS.items():
         if type(result[key]) is not int or not lo <= result[key] <= hi:
             raise DomainError('INVALID_SETTINGS')
+    if not isinstance(result['emby_server'], str) or len(result['emby_server'].strip()) > 120:
+        raise DomainError('INVALID_SETTINGS')
+    result['emby_server'] = result['emby_server'].strip()
+    excluded = result['excluded_libraries']
+    if not isinstance(excluded, list) or len(excluded) > 200 or any(
+            not isinstance(x, str) or not x.strip() or len(x.strip()) > 120 for x in excluded):
+        raise DomainError('INVALID_SETTINGS')
+    result['excluded_libraries'] = sorted({x.strip() for x in excluded})
     try:
         ZoneInfo(result['timezone'])
     except (ZoneInfoNotFoundError, TypeError):

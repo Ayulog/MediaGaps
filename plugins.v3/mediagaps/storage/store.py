@@ -123,12 +123,13 @@ class Store:
         """Reclaim SQLite pages after an explicit generation cleanup."""
         if self.engine.dialect.name != 'sqlite':
             return False
-        conn = self.engine.connect()
-        try:
-            conn.execution_options(isolation_level='AUTOCOMMIT')
-            conn.exec_driver_sql('VACUUM')
-        finally:
-            conn.close()
+        with self.lock:
+            with self.engine.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
+                conn.exec_driver_sql('VACUUM')
+                try:
+                    conn.exec_driver_sql('PRAGMA wal_checkpoint(TRUNCATE)')
+                except Exception:
+                    pass
         return True
 
 

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
-  chunkTargets, singleMovieCard, subscriptionState } from '../src/catalog.ts'
+  chunkTargets, singleMovieCard, subscriptionState, parseSearchQuery } from '../src/catalog.ts'
+import { pinyinTokens } from '../src/pinyin.ts'
 import { client, PluginApiError } from '../src/api.ts'
 import { createRefreshCoordinator } from '../src/refresh-coordinator.ts'
 import { mpPosterUrl, posterSettings, posterUrl, readHostPresentation, withPresentation } from '../src/presentation.ts'
@@ -276,4 +277,62 @@ test('unmount prevents queued reads and future refreshes without an infinite que
   finish()
   await Promise.all([first, followup, coordinator.refresh(true, true)])
   assert.equal(reads, 1)
+})
+
+test('pinyin, original_title, multi-term AND and -exclude search work across titles and collections', () => {
+  const py = pinyinTokens('流浪地球')
+  assert.ok(py.includes('liulangdiqiu'))
+  assert.ok(py.includes('lldq'))
+  assert.ok(pinyinTokens('长安十二时辰').includes('changan'))
+  assert.ok(pinyinTokens('哪吒之魔童降世').includes('nezha') || pinyinTokens('哪吒之魔童降世').includes('nazha'))
+  assert.ok(pinyinTokens('蝙蝠侠').includes('bianfuxia'))
+  assert.ok(pinyinTokens('狂飙').includes('kuangbiao'))
+
+  assert.deepEqual(parseSearchQuery('  漫威   2024  -黑豹  -预告 '), {
+    include: ['漫威', '2024'],
+    exclude: ['黑豹', '预告'],
+  })
+
+  const c1 = {
+    ...collection([
+      film(201, 'missing', { title: '流浪地球', original_title: 'The Wandering Earth', year: 2019 }),
+      film(202, 'missing', { title: '流浪地球2', original_title: 'The Wandering Earth II', year: 2023 }),
+    ]),
+    key: 'collection:900', title: '流浪地球系列', library_ids: ['lib-movies'],
+  }
+  const tv1 = season(301, 1, {
+    title: '绝命毒师', original_title: 'Breaking Bad', library_ids: ['lib-tv'],
+    summary: { expected: 7, owned: 5, missing: 2, unverified: 0, future: 0, completion: 5 / 7 },
+  })
+  const tv2 = season(302, 1, {
+    title: '三体', original_title: '3 Body Problem', library_ids: ['lib-tv'],
+    summary: { expected: 8, owned: 8, missing: 0, unverified: 0, future: 2, completion: 1 },
+    actionable_targets: [],
+  })
+  const base = prepareCatalog([c1, tv1, tv2])
+
+  // Initials & full pinyin
+  assert.deepEqual(queryCatalog(base, prefs({ searchQuery: 'lldq' })).items.map(x => x.key), ['collection:900'])
+  assert.deepEqual(queryCatalog(base, prefs({ searchQuery: 'juemingdushi' })).items.map(x => x.key), ['tv:301:1'])
+  assert.deepEqual(queryCatalog(base, prefs({ searchQuery: 'jmds' })).items.map(x => x.key), ['tv:301:1'])
+  // Original English title
+  assert.deepEqual(queryCatalog(base, prefs({ searchQuery: 'breaking bad' })).items.map(x => x.key), ['tv:301:1'])
+  assert.deepEqual(queryCatalog(base, prefs({ searchQuery: 'wandering earth' })).items.map(x => x.key), ['collection:900'])
+  // Multi-keyword AND + -exclude narrows collection members without discarding sibling films
+  const narrowed = queryCatalog(base, prefs({ searchQuery: '流浪地球 -2023' }))
+  assert.equal(narrowed.items.length, 1)
+  assert.deepEqual(narrowed.items[0].movies.map(m => m.media_id), ['201'])
+  // -exclude matching collection name drops whole collection
+  assert.equal(queryCatalog(base, prefs({ searchQuery: '-流浪地球' })).items.length, 2)
+  // Emby library filter
+  assert.deepEqual(queryCatalog(base, prefs({ libraryFilter: 'lib-movies' })).items.map(x => x.key), ['collection:900'])
+  assert.deepEqual(queryCatalog(base, prefs({ libraryFilter: 'lib-tv' })).items.map(x => x.key).sort(), ['tv:301:1', 'tv:302:1'])
+  // Future status filter & counts
+  const futureRes = queryCatalog(base, prefs({ statusFilter: 'future' }))
+  assert.equal(futureRes.counts.future, 1)
+  assert.deepEqual(futureRes.items.map(x => x.key), ['tv:302:1'])
+  // Preferences normalization keeps future & libraryFilter
+  const norm = normalizePreferences({ statusFilter: 'future', libraryFilter: 'lib-movies' })
+  assert.equal(norm.statusFilter, 'future')
+  assert.equal(norm.libraryFilter, 'lib-movies')
 })

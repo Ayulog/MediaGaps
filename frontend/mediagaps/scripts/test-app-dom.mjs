@@ -1,4 +1,4 @@
-/** Mount the real Vue SFC against an in-memory DOM and fake host transport.
+/** Mount the real Vue SFC tree against an in-memory DOM and fake host transport.
  * No MoviePilot, external network, subscription writes, or browser paint.
  * Optional: --fixture /path/from/scripts/benchmark_catalog.py
  */
@@ -16,25 +16,47 @@ const compiler = createRequire(require.resolve('vue'))('@vue/compiler-sfc')
 const esbuild = createRequire(require.resolve('vite'))('esbuild')
 const window = new Window({ url: 'https://mediagaps.test/' })
 for (const name of ['window', 'document', 'Element', 'Node', 'HTMLElement', 'SVGElement',
-  'HTMLDialogElement', 'MutationObserver', 'localStorage', 'Event', 'MouseEvent']) {
+  'HTMLDialogElement', 'MutationObserver', 'localStorage', 'Event', 'MouseEvent', 'KeyboardEvent']) {
   Object.defineProperty(globalThis, name, { configurable: true, writable: true,
     value: name === 'window' ? window : window[name] })
 }
 const { createApp, nextTick } = await import('vue')
+
+const collectedStyles = []
+let scopeCounter = 0
+const vueSfcPlugin = {
+  name: 'vue-sfc',
+  setup(build) {
+    build.onLoad({ filter: /\.vue$/ }, async args => {
+      const source = await readFile(args.path, 'utf8')
+      const { descriptor } = compiler.parse(source, { filename: args.path })
+      const scopeId = `dom-${++scopeCounter}`
+      const hasScoped = descriptor.styles.some(s => s.scoped)
+      const compiled = compiler.compileScript(descriptor, {
+        id: scopeId,
+        inlineTemplate: true,
+        templateOptions: { scoped: hasScoped },
+      })
+      for (const s of descriptor.styles) {
+        collectedStyles.push(compiler.compileStyle({ source: s.content, id: `data-v-${scopeId}`, scoped: Boolean(s.scoped) }).code)
+      }
+      const contents = compiled.content + (hasScoped ? `\nexport const __scopeId = 'data-v-${scopeId}'\n` : '')
+      return { contents, loader: 'ts', resolveDir: path.dirname(args.path) }
+    })
+  },
+}
+
 const filename = path.join(root, 'src/AppPage.vue')
-const { descriptor } = compiler.parse(await readFile(filename, 'utf8'), { filename })
-const scope = 'data-v-dom-regression'
-const compiled = compiler.compileScript(descriptor, { id: scope, inlineTemplate: true })
 const output = await esbuild.build({
-  stdin: { contents: compiled.content, sourcefile: filename, resolveDir: path.dirname(filename), loader: 'ts' },
+  entryPoints: [filename],
   bundle: true, format: 'esm', platform: 'browser', external: ['vue'], write: false,
+  plugins: [vueSfcPlugin],
 })
 const temporary = path.join(root, `.dom-test-AppPage-${process.pid}.mjs`)
 await writeFile(temporary, output.outputFiles[0].text)
 const Component = (await import(pathToFileURL(temporary).href)).default
-Component.__scopeId = scope
 const style = document.createElement('style')
-style.textContent = compiler.compileStyle({ source: descriptor.styles[0].content, id: scope, scoped: true }).code
+style.textContent = collectedStyles.join('\n')
 document.head.append(style)
 
 function synthetic(count = 2590) {
@@ -42,13 +64,14 @@ function synthetic(count = 2590) {
     const id = String(100000 + Math.floor(index / 2)), season = index % 2 + 1
     const target = { key: `tv:${id}:${season}`, media_source: 'themoviedb', media_type: 'tv', media_id: id,
       title: `示例剧集 ${id}`, season, year: 2000 + index % 26 }
-    return { ...target, poster: null, ignored: false, covered: false, subscription_ids: [],
-      missing_episodes: [8], unverified_episodes: [], owned_episodes: [1, 2, 3, 4, 5, 6, 7], movies: [],
-      summary: { expected: 8, owned: 7, missing: 1, unverified: 0, completion: .875, actionable: 1 },
+    return { ...target, poster: null, ignored: false, covered: false, subscription_ids: [], subscriptions: [],
+      library_ids: ['lib-tv'], missing_episodes: [8], unverified_episodes: [], future_episodes: [], movies: [],
+      summary: { expected: 8, owned: 7, missing: 1, unverified: 0, future: 0, completion: .875, actionable: 1 },
       actionable_targets: [target] }
   })
   return { presentation_version: 1, generation: 'dom-fixture', report: { generation: 'dom-fixture', observed_at: '2026-11-16T00:00:00Z', metadata_complete: true },
-    summary: { expected: count * 8, owned: count * 7, missing: count }, items,
+    libraries: [{ id: 'lib-tv', name: '剧集库', type: 'tvshows' }],
+    summary: { expected: count * 8, owned: count * 7, missing: count, actionable: count, unverified: 0, covered: 0, future: 0 }, items,
     coverage: { status: 'fresh', refresh_pending: false } }
 }
 const fixtureIndex = process.argv.indexOf('--fixture')
@@ -84,15 +107,23 @@ function mount(handlers = {}) {
     async get(url) {
       const route = url.split('/v1/')[1] ?? url; calls.push(['get', route])
       if (handlers.get) { const value = handlers.get(route); if (value !== undefined) return value }
-      if (route === 'reports/catalog') return envelope(fixture)
+      if (route === 'reports/catalog' || route.startsWith('reports/catalog?')) return envelope(fixture)
       if (route === 'scans') return envelope([])
       if (route === 'settings') return envelope({ config: {}, revision: 'fixture' })
+      if (route === 'servers') return envelope({ servers: [], selected: '', error: null })
+      if (route === 'libraries/available') return envelope([])
+      if (route === 'ignore-rules') return envelope([])
       throw new Error(`Unexpected GET ${route}`)
     },
     async post(url, body, options) {
       const route = url.split('/v1/')[1]; calls.push(['post', route, body, options])
       if (handlers.post) return handlers.post(route, body, options)
       throw new Error(`Unexpected POST ${route}`)
+    },
+    async delete(url, options) {
+      const route = url.split('/v1/')[1]; calls.push(['delete', route, options])
+      if (handlers.delete) return handlers.delete(route, options)
+      throw new Error(`Unexpected DELETE ${route}`)
     },
   }
   const app = createApp(Component, { pluginId: 'MediaGaps', api })
@@ -122,7 +153,7 @@ try {
   await check('rendering is bounded; grouped counters match; sort and filters update DOM', async () => {
     const expected = queryCatalog(prepareCatalog(fixture.items, 'all', true), { ...DEFAULT_PREFERENCES }).items.length
     assert.match(mounted.element.querySelector('.mg-select-tools').textContent, new RegExp(`显示 ${expected} 项`))
-    assert.equal(Number(button('待补缺').querySelector('b').textContent), expected)
+    assert.equal(Number(button('待补缺', mounted.element.querySelector('.mg-pills')).querySelector('b').textContent), expected)
     await click('加载更多'); assert.equal(mounted.element.querySelectorAll('.mg-card').length, 96)
     await select('排序字段', 'title'); await select('排序方向', 'asc')
     const sorted = queryCatalog(prepareCatalog(fixture.items, 'all', true), { ...DEFAULT_PREFERENCES, sortBy: 'title', sortDirection: 'asc' }).items
@@ -204,7 +235,7 @@ try {
       decodeURIComponent(route) === 'reports/presentation/collection:4' ? envelope({
         'movie:1':{poster:'https://image.tmdb.org/t/p/original/x.jpg',vote_average:6.7,vote_count:10},
         'movie:2':{poster:null,vote_average:0,vote_count:0}}) : undefined})
-    await settle(); await new Promise(resolve => setTimeout(resolve, 450)); await settle()
+    await settle(); await new Promise(resolve => setTimeout(resolve, 350)); await settle()
     const card = mounted.element.querySelector('.mg-card')
     assert.equal(card.querySelector('.mg-poster-rating').textContent, 'TMDB 最高 6.7')
     const poster = 'https://image.tmdb.org/t/p/w500/x.jpg'
@@ -219,6 +250,167 @@ try {
     assert.equal(mounted.element.querySelector('.mg-detail-movies img').getAttribute('src'), shared)
     assert.match(mounted.element.querySelector('.mg-detail-movies').textContent,/暂无评分/)
     assert.equal(mounted.calls.filter(c=>decodeURIComponent(c[1]).endsWith('presentation/collection:4')).length,1)
+  })
+
+  await check('v0.5.0 presentation_version 2 batches multiple visible groups in a single POST', async () => {
+    const items = [10, 11, 12].map(id => ({
+      key: `tv:${id}:1`, media_source: 'themoviedb', media_type: 'tv', media_id: String(id),
+      title: `新剧 ${id}`, season: 1, year: 2025, poster: null, ignored: false, covered: false,
+      subscription_ids: [], subscriptions: [], library_ids: ['lib-tv'],
+      missing_episodes: [2], unverified_episodes: [], future_episodes: [], movies: [],
+      summary: { expected: 2, owned: 1, missing: 1, unverified: 0, future: 0, completion: .5, actionable: 1 },
+      actionable_targets: [{ key: `tv:${id}:1`, media_source: 'themoviedb', media_type: 'tv', media_id: String(id), season: 1, title: `新剧 ${id}` }],
+    }))
+    const catalog = { ...synthetic(1), presentation_version: 2, items }
+    const batchCalls = []
+    mount({
+      get: route => route === 'reports/catalog' ? envelope(catalog) :
+        route === 'reports/presentation' ? envelope({}) : undefined,
+      post: (route, body) => {
+        assert.equal(route, 'reports/presentation/batch')
+        batchCalls.push(body.keys)
+        return envelope({
+          'tv:10': { poster: '/p10.jpg', vote_average: 8.4, vote_count: 50 },
+          'tv:11': { poster: '/p11.jpg', vote_average: 7.9, vote_count: 20 },
+          'tv:12': { poster: '/p12.jpg', vote_average: 8.1, vote_count: 30 },
+        })
+      },
+    })
+    await settle(); await new Promise(resolve => setTimeout(resolve, 350)); await settle()
+    assert.equal(batchCalls.length, 1)
+    assert.deepEqual(batchCalls[0], ['tv:10:1', 'tv:11:1', 'tv:12:1'])
+    const ratings = [...mounted.element.querySelectorAll('.mg-poster-rating')].map(el => el.textContent)
+    assert.ok(ratings.includes('TMDB 8.4') && ratings.includes('TMDB 7.9') && ratings.includes('TMDB 8.1'))
+  })
+
+  await check('v0.5.0 workbench: clickable stats, future view, refresh group, detail subs & episode ignore, ignore tab, settings scope', async () => {
+    const tvCard = {
+      key: 'tv:501:1', media_source: 'themoviedb', media_type: 'tv', media_id: '501',
+      title: '绝命毒师', original_title: 'Breaking Bad', season: 1, year: 2008,
+      poster: '/bb.jpg', vote_average: 8.9, vote_count: 1000, ignored: false, covered: false,
+      library_ids: ['lib-tv'],
+      subscription_ids: [77],
+      subscriptions: [{ id: 77, state: 'R', best_version: 1, season: 1, start_episode: 1, total_episode: 7 }],
+      missing_episodes: [2], unverified_episodes: [], future_episodes: [7], movies: [],
+      summary: { expected: 6, owned: 5, missing: 1, unverified: 0, future: 1, completion: 5 / 6, actionable: 1 },
+      actionable_targets: [{ key: 'tv:501:1', media_source: 'themoviedb', media_type: 'tv', media_id: '501', season: 1, title: '绝命毒师' }],
+    }
+    const futureMovie = {
+      key: 'movie:601', media_source: 'themoviedb', media_type: 'movie', media_id: '601',
+      title: '流浪地球3', original_title: 'The Wandering Earth III', year: 2027,
+      poster: '/we3.jpg', vote_average: 0, vote_count: 0, ignored: false, covered: false,
+      library_ids: ['lib-mov'], subscription_ids: [], subscriptions: [],
+      movies: [{ key: 'themoviedb:movie:601', media_type: 'movie', media_id: '601', title: '流浪地球3',
+        original_title: 'The Wandering Earth III', year: 2027, date: '2027-02-06',
+        eligibility: 'future', inventory_state: 'missing', ignored: false }],
+      summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 1, completion: null, actionable: 0 },
+      actionable_targets: [],
+    }
+    const catalog = {
+      presentation_version: 2, etag: 'v050-etag',
+      report: { generation: 'g050', observed_at: '2026-11-19T00:00:00Z', metadata_complete: true },
+      libraries: [{ id: 'lib-tv', name: '美剧库', type: 'tvshows' }, { id: 'lib-mov', name: '电影库', type: 'movies' }],
+      summary: { expected: 6, owned: 5, missing: 1, actionable: 1, unverified: 0, covered: 0, future: 2 },
+      items: [tvCard, futureMovie],
+      coverage: { status: 'fresh', refresh_pending: false },
+    }
+    const rulesFixture = [{
+      id: 'rule-1', kind: 'collection', kind_label: '合集/电影', target: 'collection:99',
+      display_title: '复仇者联盟合集', year: 2012, poster: '/av.jpg', reason: '手动忽略', active: true,
+    }]
+    let refreshedGroup = false
+    let ignoredEpisodeTarget = ''
+    let batchDeletedIds = []
+    mount({
+      get: route => {
+        if (route === 'reports/catalog' || route.startsWith('reports/catalog?')) return envelope(catalog)
+        if (route === 'reports/presentation') return envelope({})
+        if (decodeURIComponent(route) === 'reports/groups/tv:501:1') {
+          return envelope({
+            key: 'tv:501:1', rows: [
+              { key: 'themoviedb:tv:501:1:1', episode: 1, inventory_state: 'owned', eligibility: 'eligible', date: '2008-01-20', ignored: false },
+              { key: 'themoviedb:tv:501:1:2', episode: 2, inventory_state: 'missing', eligibility: 'eligible', date: '2008-01-27', ignored: false },
+              { key: 'themoviedb:tv:501:1:7', episode: 7, inventory_state: 'missing', eligibility: 'future', date: '2027-01-01', ignored: false },
+            ],
+          })
+        }
+        if (route === 'ignore-rules') return envelope(rulesFixture)
+        if (route === 'servers') return envelope({ servers: [{ name: 'Emby-Main', host: 'http://emby:8096' }], selected: '', error: null })
+        if (route === 'libraries/available') return envelope([
+          { id: 'lib-tv', name: '美剧库', type: 'tvshows', excluded: false },
+          { id: 'lib-mov', name: '电影库', type: 'movies', excluded: false },
+        ])
+        if (route === 'settings') return envelope({ config: { enabled: true, emby_server: '', excluded_libraries: [], notify_new_gaps: false }, revision: 'rev-1' })
+        return undefined
+      },
+      post: (route, body) => {
+        if (decodeURIComponent(route) === 'groups/tv:501:1/refresh') {
+          refreshedGroup = true
+          return envelope({ patched: true, refreshed: ['tv:501:1'] })
+        }
+        if (route === 'ignore-rules/batch') {
+          ignoredEpisodeTarget = body.items[0].target
+          return envelope({ added: 1 })
+        }
+        if (route === 'ignore-rules/batch-delete') {
+          batchDeletedIds = body.ids
+          return envelope({ deleted: body.ids.length })
+        }
+        if (route === 'reports/presentation/batch') return envelope({})
+        throw new Error(`Unexpected POST ${route}`)
+      },
+    })
+    await settle()
+
+    // 1) Click top stat card "即将上映" -> toggles statusFilter to future and shows both future items
+    await click('即将上映', mounted.element.querySelector('.mg-stats'))
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 2)
+    // Filter by Emby library "电影库" -> only 流浪地球3
+    await select('媒体库筛选', 'lib-mov')
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 1)
+    assert.equal(mounted.element.querySelector('.mg-card h3').textContent, '流浪地球3')
+    await select('媒体库筛选', 'all')
+
+    // 2) Pinyin search ("jmds" -> 绝命毒师) with Enter flush
+    const searchInput = mounted.element.querySelector('input[aria-label="搜索缺口"]')
+    searchInput.value = 'jmds'
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }))
+    searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await settle()
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 1)
+    assert.equal(mounted.element.querySelector('.mg-card h3').textContent, '绝命毒师')
+
+    // 3) Single-card 复核入库
+    await click('复核入库', mounted.element.querySelector('.mg-card'))
+    assert.equal(refreshedGroup, true)
+
+    // 4) Open TV season detail -> inspect matched MP subscription + episode filter + per-episode ignore
+    await click('详情', mounted.element.querySelector('.mg-card'))
+    const dialog = mounted.element.querySelector('dialog')
+    assert.match(dialog.textContent, /#77/)
+    assert.match(dialog.textContent, /洗版模式/)
+    assert.match(dialog.textContent, /S01 · E01–E07/)
+    await click('缺失', dialog.querySelector('.mg-episode-filters'))
+    assert.equal(dialog.querySelectorAll('.mg-episode').length, 1)
+    await click('忽略本集', dialog)
+    assert.equal(ignoredEpisodeTarget, 'themoviedb:tv:501:1:2')
+    await click('关闭', dialog)
+
+    // 5) Ignore tab readable display_title + atomic batch restore
+    await click('已忽略')
+    assert.match(mounted.element.textContent, /复仇者联盟合集/)
+    assert.match(mounted.element.textContent, /合集\/电影/)
+    await click('全选 (1)')
+    await click('批量恢复')
+    assert.deepEqual(batchDeletedIds, ['rule-1'])
+
+    // 6) Settings tab Emby server dropdown, library exclusion & notification toggle
+    await click('扫描与设置')
+    assert.ok(mounted.element.querySelector('select[aria-label="目标 Emby 服务器"]'))
+    assert.match(mounted.element.textContent, /Emby-Main/)
+    assert.match(mounted.element.textContent, /美剧库/)
+    assert.match(mounted.element.textContent, /跨库库存并集/)
+    assert.match(mounted.element.textContent, /发现新增确定缺口时发送 MoviePilot 通知/)
   })
 
   await check('older running backend serves individual cards from MoviePilot metadata', async () => {

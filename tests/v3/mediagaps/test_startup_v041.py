@@ -1,8 +1,4 @@
-"""Lifecycle integration tests for the real plugin entry point.
-
-MoviePilot scheduling and upstream adapters are isolated. Store, API, coverage,
-scan scheduling and the MediaGaps class execute their production code.
-"""
+"""Lifecycle integration tests for the real plugin entry point."""
 import sys
 import types
 import unittest
@@ -40,6 +36,9 @@ class StartupLifecycleTests(unittest.TestCase):
             def get_database(self):
                 return types.SimpleNamespace(engine=self._test_engine)
 
+            def post_message(self, **kwargs):
+                pass
+
         plugin_module._PluginBase = PluginBase
         logging_module = types.ModuleType('app.sdk.logging')
         logging_module.logger = Mock()
@@ -54,15 +53,14 @@ class StartupLifecycleTests(unittest.TestCase):
             'app.sdk.logging': logging_module, 'app.sdk.scheduler': self.host_scheduler,
         }))
         source = Path(bootstrap.ROOT) / 'plugins.v3' / 'mediagaps' / '__init__.py'
-        self.entry = types.ModuleType('mediagaps._startup_fixture_v041')
+        self.entry = types.ModuleType('mediagaps._startup_fixture_v050')
         self.entry.__file__ = str(source)
         self.entry.__package__ = 'mediagaps'
         exec(compile(source.read_text(encoding='utf-8'), str(source), 'exec'), self.entry.__dict__)
         self.reader = Mock(spec=['list_all', 'matching'])
         self.reader.list_all.return_value = []
         self.reader.matching.side_effect = AssertionError('Lifecycle must not preflight subscriptions')
-        self.creator = Mock(spec=['create', 'create_quick'])
-        self.creator.create.side_effect = AssertionError('Lifecycle must never create subscriptions')
+        self.creator = Mock(spec=['create_quick'])
         self.creator.create_quick.side_effect = AssertionError('Lifecycle must never create subscriptions')
         self.emby_factory = self.stack.enter_context(patch.object(self.entry, 'EmbyReadAdapter',
             side_effect=AssertionError('Lifecycle must not enumerate Emby')))
@@ -70,16 +68,15 @@ class StartupLifecycleTests(unittest.TestCase):
             side_effect=AssertionError('Lifecycle must not read TMDB')))
         self.stack.enter_context(patch.object(self.entry, 'SubscriptionReadAdapter', return_value=self.reader))
         self.stack.enter_context(patch.object(self.entry, 'SubscriptionCreateAdapter', return_value=self.creator))
-        self.stack.enter_context(patch.object(self.entry, 'host_fingerprint',
-            return_value=next(iter(self.entry.MediaGaps.KNOWN_HOST_FINGERPRINTS))))
+        self.stack.enter_context(patch.object(self.entry, 'host_fingerprint', return_value='runtime-contract'))
         self.plugin = self.entry.MediaGaps()
         self.plugin._test_engine = self.engine
         self.addCleanup(self.plugin.stop_service)
 
-    def initialize(self, enabled=True, subscription_enabled=True):
+    def initialize(self, enabled=True, subscription_enabled=True, **extra):
         with patch.object(self.entry.API, 'warm_catalog',
                           side_effect=AssertionError('Startup must not build the catalog')):
-            self.plugin.init_plugin({'enabled': enabled, 'subscription_enabled': subscription_enabled})
+            self.plugin.init_plugin({'enabled': enabled, 'subscription_enabled': subscription_enabled, **extra})
         self.assertIsNone(self.plugin.startup_error)
         self.assertIsInstance(self.plugin.store, self.entry.Store)
 
@@ -102,7 +99,6 @@ class StartupLifecycleTests(unittest.TestCase):
         self.metadata_factory.assert_not_called()
         self.reader.list_all.assert_not_called()
         self.reader.matching.assert_not_called()
-        self.creator.create.assert_not_called()
         self.creator.create_quick.assert_not_called()
 
     def test_init_and_catalog_request_are_local_until_background_tick(self):
@@ -128,7 +124,6 @@ class StartupLifecycleTests(unittest.TestCase):
         self.assertTrue(self.plugin.api.report_catalog(user=user).data['result']['items'][0]['covered'])
         self.assertEqual(self.jobs['mediagaps_catalog_tick']['delay_seconds'], 15)
         self.assertIsNotNone(self.plugin.store.get('state', 'subscription_snapshot'))
-        self.assertEqual(self.plugin.store.list_all('actions'), [])
 
     def test_restart_restores_catalog_and_subscription_snapshot_without_upstream(self):
         self.initialize()
@@ -189,48 +184,23 @@ class StartupLifecycleTests(unittest.TestCase):
         self.assertEqual([(job['job_id'], job['delay_seconds']) for job in self.job_calls()],
                          [('mediagaps_tick', 30), ('mediagaps_catalog_tick', 1)])
 
-    def test_old_scanner_does_not_run_reloaded_plans_or_scheduler(self):
+    def test_old_scanner_does_not_run_reloaded_scheduler(self):
         self.initialize()
-        old_scanner, old_plans, old_scheduler = self.plugin.scanner, self.plugin.plans, self.plugin.scheduler
-        replacement_plans = Mock(spec=['tick'])
+        old_scanner, old_scheduler = self.plugin.scanner, self.plugin.scheduler
         replacement_scheduler = Mock(spec=['start_due'])
 
         def reload_during_scan():
             self.initialize()
-            self.plugin.plans = replacement_plans
             self.plugin.scheduler = replacement_scheduler
 
         self.host_scheduler.add_plugin_once_job.reset_mock()
         with patch.object(old_scanner, 'tick', side_effect=reload_during_scan), \
-             patch.object(old_plans, 'tick') as old_plan_tick, \
              patch.object(old_scheduler, 'start_due') as old_schedule_start:
             self.plugin.tick()
-            old_plan_tick.assert_not_called()
             old_schedule_start.assert_not_called()
-        replacement_plans.tick.assert_not_called()
         replacement_scheduler.start_due.assert_not_called()
         self.assertEqual([(job['job_id'], job['delay_seconds']) for job in self.job_calls()],
                          [('mediagaps_tick', 30), ('mediagaps_catalog_tick', 1)])
-
-    def test_action_job_requires_queued_action_and_enabled_subscription(self):
-        self.initialize()
-        self.assertNotIn('mediagaps_action_tick', self.jobs)
-        with self.plugin.store.transaction() as tx:
-            tx.put('actions', 'unknown', {'state': 'RECONCILING', 'items': [{'state': 'UNKNOWN'}]})
-        self.host_scheduler.add_plugin_once_job.reset_mock()
-        self.plugin.schedule()
-        self.assertEqual([job['job_id'] for job in self.job_calls()], ['mediagaps_tick'])
-        with self.plugin.store.transaction() as tx:
-            tx.put('actions', 'queued', {'state': 'QUEUED', 'items': [{'state': 'QUEUED'}]})
-        self.host_scheduler.add_plugin_once_job.reset_mock()
-        self.plugin.schedule()
-        self.assertIn('mediagaps_action_tick', [job['job_id'] for job in self.job_calls()])
-        self.plugin.config['subscription_enabled'] = False
-        self.host_scheduler.add_plugin_once_job.reset_mock()
-        self.plugin.schedule()
-        self.assertNotIn('mediagaps_action_tick', [job['job_id'] for job in self.job_calls()])
-        self.creator.create.assert_not_called()
-        self.creator.create_quick.assert_not_called()
 
     def test_paused_scan_alone_keeps_idle_polling_delay(self):
         self.initialize()
@@ -242,23 +212,16 @@ class StartupLifecycleTests(unittest.TestCase):
         self.assertEqual([(job['job_id'], job['delay_seconds']) for job in self.job_calls()],
                          [('mediagaps_tick', 30)])
 
-    def test_disabled_subscriptions_do_not_poll_fast_for_old_queued_actions(self):
-        self.initialize(subscription_enabled=False)
-        with self.plugin.store.transaction() as tx:
-            tx.put('actions', 'old-queued', {
-                'state': 'QUEUED', 'items': [{'state': 'QUEUED'}]})
-        self.host_scheduler.add_plugin_once_job.reset_mock()
-        self.plugin.schedule()
-        self.assertEqual(self.plugin._next_delay(), 30)
-        self.assertEqual([(job['job_id'], job['delay_seconds']) for job in self.job_calls()],
-                         [('mediagaps_tick', 30)])
-        self.assert_no_upstream_or_creation()
+    def test_scope_revision_increments_when_excluded_libraries_change(self):
+        self.initialize(excluded_libraries=[])
+        rev1 = self.plugin.context['scope_revision']
+        self.initialize(excluded_libraries=['lib-anime'])
+        rev2 = self.plugin.context['scope_revision']
+        self.assertEqual(rev2, rev1 + 1)
 
     def test_background_schedule_error_uses_retry_state_not_startup_error(self):
         self.initialize()
         self.seed_report()
-        # The report deliberately has no source task. The real scheduler tries
-        # a recheck, receives SCOPE_CHANGED, and records its bounded retry.
         self.plugin.tick()
         retry = self.plugin.store.get('state', 'scan_retry')['reconcile']
         self.assertEqual(retry['code'], 'SCOPE_CHANGED')
@@ -285,6 +248,16 @@ class StartupLifecycleTests(unittest.TestCase):
         self.plugin.stop_service()
         self.assertEqual(self.jobs, {})
         self.assertFalse(self.plugin._catalog_job_registered)
+
+    def test_get_service_registers_watchdog_only_when_enabled(self):
+        self.initialize(enabled=False)
+        self.assertEqual(self.plugin.get_service(), [])
+        self.initialize(enabled=True)
+        services = self.plugin.get_service()
+        self.assertEqual(len(services), 1)
+        self.assertEqual(services[0]['id'], 'mediagaps_watchdog')
+        self.assertEqual(services[0]['trigger'], 'interval')
+        self.assertEqual(services[0]['func'], self.plugin.ensure_scheduled)
 
 
 if __name__ == '__main__':

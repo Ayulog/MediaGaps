@@ -44,8 +44,6 @@ class MetadataCache:
     def _usage(self, tx):
         usage = tx.get('state', self.USAGE_KEY)
         if not isinstance(usage, dict) or 'bytes' not in usage or 'count' not in usage:
-            # One lazy migration of existing caches; plugin startup does not
-            # deserialize the cache and every subsequent write is incremental.
             rows = tx.list_all(self.NS)
             usage = {'bytes': sum(self._size(row) for row in rows), 'count': len(rows)}
         return usage
@@ -57,14 +55,24 @@ class MetadataCache:
 
     @staticmethod
     def presentation(key, data):
-        """Only export artwork and TMDB votes, keyed by the individual title identity."""
+        """Export artwork, TMDB votes, and original title keyed by individual title identity."""
         collection = key.startswith('collection:')
         kind = 'movie' if collection else key.split(':')[2]
         rows = data if collection else [data]
-        return {f"{kind}:{row['id']}": {
-                    'poster': row.get('poster') or row.get('poster_path'),
-                    'vote_average': row.get('vote_average'), 'vote_count': row.get('vote_count')}
-                for row in rows if isinstance(row, dict) and row.get('id')}
+        result = {}
+        for row in rows:
+            if not isinstance(row, dict) or not row.get('id'):
+                continue
+            entry = {
+                'poster': row.get('poster') or row.get('poster_path'),
+                'vote_average': row.get('vote_average'),
+                'vote_count': row.get('vote_count'),
+            }
+            orig = row.get('original_title') or row.get('original_name')
+            if orig:
+                entry['original_title'] = orig
+            result[f"{kind}:{row['id']}"] = entry
+        return result
 
     def presentation_index(self):
         now = self.clock()
@@ -96,8 +104,6 @@ class MetadataCache:
     def _evict(self, tx, usage):
         if self.max_bytes <= 0 or usage['bytes'] <= self.max_bytes:
             return
-        # Fetch candidates together only when over budget. Leave headroom so
-        # writes near the limit do not repeatedly sort the whole cache.
         rows = zip(tx.keys(self.NS), tx.list_all(self.NS))
         items = [(record.get('first_stored_at') or record.get('stored_at') or '',
                   self._size(record), key) for key, record in rows]
@@ -135,8 +141,6 @@ class MetadataCache:
         self._stats_value = None
         return removed
 
-    # Backwards-compatible explicit operation. Normal metadata fallback never
-    # calls this automatically.
     def cleanup_expired(self):
         return self.purge_expired()
 

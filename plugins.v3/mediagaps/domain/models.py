@@ -9,6 +9,23 @@ class DomainError(ValueError):
         super().__init__(message or code)
 
 
+def parse_emby_version(value):
+    """Parse leading semantic/numeric components of an Emby server version."""
+    if not isinstance(value, str):
+        return None
+    match = re.match(r'\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?', value)
+    if not match:
+        return None
+    parts = [int(group) for group in match.groups() if group is not None]
+    return tuple(parts) if len(parts) >= 2 else None
+
+
+def supports_implicit_nonvirtual(version):
+    """Emby 4.8+ omits LocationType/IsVirtualItem for standard non-virtual items."""
+    parsed = parse_emby_version(version)
+    return parsed is not None and parsed >= (4, 8)
+
+
 @dataclass(frozen=True, order=True)
 class TitleKey:
     media_source: str
@@ -110,12 +127,20 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
             continue
         try:
             title = title_from_provider(item)
-            result.titles[title.key] = {'title': item.get('Name', ''), 'year': item.get('ProductionYear'), 'identity': title}
+            existing = result.titles.get(title.key)
+            libs = sorted(set((existing or {}).get('library_ids', [])) | set(item.get('library_ids', [])))
+            result.titles[title.key] = {
+                'title': item.get('Name', '') or (existing or {}).get('title', ''),
+                'year': item.get('ProductionYear') or (existing or {}).get('year'),
+                'identity': title,
+                'library_ids': libs,
+            }
             if item['Type'] == 'Series':
                 series[key] = title
         except DomainError:
             result.uncertain_types.add('movie' if item['Type'] == 'Movie' else 'tv')
             result.diagnostics.append({'code': 'IDENTITY_UNVERIFIED', 'item_id': item['Id']})
+    emby_omission = supports_implicit_nonvirtual(emby_version)
     for key, item in unique.items():
         kind = item.get('Type')
         if key in conflicts or kind not in ('Movie', 'Episode'):
@@ -123,9 +148,8 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
         if item.get('LocationType') == 'Virtual' or item.get('IsVirtualItem') is True or item.get('IsFolder') is True:
             result.diagnostics.append({'code': 'VIRTUAL_OR_FOLDER', 'item_id': item['Id']})
             continue
-        # Emby documents omitting LocationType for non-virtual items. Apply only
-        # to the exact original-server version verified in the target environment.
-        implicit_nonvirtual = (emby_version == '4.10.2.0' and 'LocationType' not in item
+        # Emby 4.8+ documents omitting LocationType/IsVirtualItem for non-virtual items.
+        implicit_nonvirtual = (emby_omission and 'LocationType' not in item
                                and 'IsVirtualItem' not in item)
         if item.get('IsFolder') is not False or (item.get('LocationType') not in ('FileSystem', 'Remote', 'Offline') and not implicit_nonvirtual):
             result.uncertain_types.add('movie' if kind == 'Movie' else 'tv')
@@ -139,21 +163,25 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
                 if title is None:
                     result.uncertain_types.add('tv')
                     raise DomainError('SERIES_IDENTITY_UNVERIFIED')
+                if title.key in result.titles and item.get('library_ids'):
+                    result.titles[title.key]['library_ids'] = sorted(
+                        set(result.titles[title.key].get('library_ids', [])) | set(item.get('library_ids', []))
+                    )
                 season, start = item.get('ParentIndexNumber'), item.get('IndexNumber')
                 end = item.get('IndexNumberEnd')
                 end = start if end is None else end
                 if (any(type(n) is not int for n in (season, start, end)) or season < 0
-                        or start < 1 or end < start or end-start+1 > multi_episode_limit):
+                        or start < 1 or end < start or end - start + 1 > multi_episode_limit):
                     if type(season) is int and season >= 0:
                         result.uncertain_seasons.add((title.key, season))
                     else:
                         result.uncertain_titles.add(title.key)
                     raise DomainError('NUMBERING_SUSPECT')
-                units = [Unit(title, season, n) for n in range(start, end+1)]
+                units = [Unit(title, season, n) for n in range(start, end + 1)]
             for unit in units:
                 result.evidence.setdefault(unit, []).append({'server_id': item['server_id'], 'item_id': item['Id'],
                     'library_ids': item.get('library_ids', []), 'observed_at': item.get('observed_at'),
-                    'existence_basis': 'emby-4.10.2.0-virtual-only' if implicit_nonvirtual else 'explicit-location-type',
+                    'existence_basis': 'emby-4.8+-virtual-only' if implicit_nonvirtual else 'explicit-location-type',
                     'version_count': None})
         except DomainError as exc:
             result.diagnostics.append({'code': exc.code, 'item_id': item['Id']})

@@ -1,5 +1,30 @@
 # 变更记录
 
+## 0.5.0 — 2026-11-19
+
+### 通用兼容与架构清理
+- **Emby 4.8+ 通用支持**：移除 `4.10.2.0` 硬编码校验，使用语义化版本解析兼容 Emby 4.8 / 4.9 / 4.10+。
+- **多 Emby 服务器与排除媒体库**：支持在设置中选择目标 Emby 服务器（不再因同时配置 Plex/Jellyfin 或多台 Emby 而报错），支持排除指定 Emby 媒体库（附跨库库存并集影响提示），范围变更自动推进 `scope_revision`。
+- **运行时契约自检**：移除脆弱的宿主文件 SHA256 白名单，改为实时反射检查 MoviePilot 订阅/媒体服务契约，兼容 `system_version: ">=3.2.5"` 后续升级。
+- **严格管理员权限**：继续保持仅限 MoviePilot 超级用户与 Emby 管理员/所有者访问。
+- **双轨清理**：移除未使用的历史 `action-plans / actions / todos` 后端与预检代码，保留历史 SQLite 数据兼容不破坏升级。
+
+### 扫描、增量与性能引擎
+- **消除缓存命中空等限流**：本地元数据/身份缓存命中与 `rebuild_groups` 零 RPM 等待，在单次 `time_slice_seconds` 内连续推进。
+- **接入并发与跨集上限**：`tmdb_concurrency` 真正驱动连续未缓存 TMDB 元数据并发拉取；`multi_episode_limit` 接入库存展开路径。
+- **局部增量刷新（`dirty_refresh`）**：15 分钟增量轮询发现新入库变更时优先局部原位更新，不再动辄触发全库两遍复查；全库两遍复查改为**逐库两遍 + 每库最多 3 次局部重试**，避免扫描期间入库浪费已核验媒体库。
+- **目录与海报补齐优化**：移除目录 JSON 中未使用的 `owned_episodes`；支持 `etag` / `If-None-Match` 条件读取（无变化返回 `unchanged: true`）；新增 `POST /v1/reports/presentation/batch`（单次最多 20 组）合并可见卡片海报/评分补齐；修复 `quick_subscribe` 覆盖缓存先接收后立即失效的缺陷。
+- **调度守护与空间回收**：`get_service()` 注册 5 分钟轻量守护并在 `report_catalog` 主动触发 `ensure_scheduled()`，解决宿主重启后定时轮询与后台订阅刷新未自动恢复的问题；修复 `Store.vacuum()` 的 SQLAlchemy 2.0 AUTOCOMMIT 写法，手动“清理旧报告代”后自动执行 SQLite `VACUUM` 与 WAL checkpoint 回收空闲磁盘空间。
+
+### 工作台体验与新功能
+- **增强搜索**：支持中文全拼/首字母（内建 GB2312 一级字库 + 常用影视多音字）、外文原名（`original_title`）、空格多词 AND 与 `-词` 排除，输入防抖与偏好防抖持久化。
+- **媒体库筛选与即将上映视图**：顶部支持按 Emby 媒体库筛选，新增“即将上映”（`future`）状态胶囊与卡片徽章；顶部统计卡支持点击切换对应状态筛选并高亮。
+- **单卡/详情“复核入库”**：新增 `POST /v1/groups/{key}/refresh` 原位正向复核，单部电影/合集/剧集无需等轮询即可确认新入库。
+- **详情弹窗升级**：展示已匹配的 MoviePilot 订阅明细（ID、状态、普通/洗版模式、季与集号范围），直接定位范围/模式冲突；电视剧分集详情支持状态筛选胶囊与单集独立忽略。
+- **可读的已忽略管理与原子批量恢复**：`GET /v1/ignore-rules` 返回解析后的片名、年份、海报缩略图、季/集号与中文类型标签；批量恢复改为单事务 `POST /v1/ignore-rules/batch-delete`。
+- **新增确定缺口通知推送**（默认关闭）：`notify_new_gaps` 开启后，在 `dirty_refresh` / `target_refresh` 发现新增确定缺口时通过 MoviePilot 发送通知（首次扫描与部分扫描不推送、尊重静默时段、去重不重复刷屏）。
+- **前端模块化与构建清理**：将 1,418 行 `AppPage.vue` 拆分为 6 个独立 `<style scoped>` 组件；`Config.vue` 对齐 `config.py` 默认值并适配暗黑模式；Vite 启用 `emptyOutDir: true` 清理历史冗余分块；CI 增加 `pnpm test` 与插件包构建校验。
+
 ## 0.4.4 — 2026-11-18
 
 - 目录和合集详情优先通过 MoviePilot 的图片缓存加载海报，原图地址按宿主卡片的 w500 规格取图。全局缓存关闭时，仅为插件海报请求缓存。宿主取图失败时回退至图片源。
