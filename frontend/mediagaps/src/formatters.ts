@@ -129,6 +129,9 @@ export function taskKindLabel(kind: string): string {
     dirty_refresh: '局部增量刷新',
     target_refresh: '缺口复查',
     reconcile: '全库复查',
+    metadata_retry: '元数据重试',
+    report_rebuild: '重算报告',
+    proof_withdrawal: '旧证据撤回',
   }
   return map[kind] || kind || '扫描任务'
 }
@@ -138,7 +141,7 @@ export function taskPhase(task: any): string {
     discover: '准备读取', libraries: '读取媒体库', inventory: '读取库存',
     identity_queue: '准备身份核对', identity: '核对作品身份', index: '整理作品索引', metadata: '补全媒体信息',
     rebuild_index: '更新库存索引', rebuild_groups: '重算缺口', publish: '生成报告', changed: '读取变更',
-    dirty_apply: '更新变更目标',
+    poll_done: '完成变更轮询', dirty_step: '更新变更目标', dirty_apply: '更新变更目标', dirty_finish: '汇总增量报告',
     recheck_server: '核对服务器', recheck_access: '核对读取范围', recheck_libraries: '核对媒体库',
     recheck_inventory: '复查库存', recheck_between: '准备第二遍复查', recheck_final_server: '核验服务器',
     recheck_final_access: '核验读取范围', recheck_final_libraries: '核验媒体库', done: '已完成',
@@ -148,13 +151,31 @@ export function taskPhase(task: any): string {
 
 export function taskProgress(task: any): string {
   if (task.phase === 'metadata') return `已完成 ${task.metadata_done || 0}，待处理 ${task.metadata_pending ?? (task.metadata_queue || []).length}`
-  if (task.phase === 'dirty_apply') return `已处理 ${task.dirty_done || 0} / ${task.dirty_count || 0} 个变更`
+  if (task.phase === 'dirty_step' || task.phase === 'dirty_apply') return `已处理 ${task.dirty_done || 0} / ${task.dirty_count || 0} 个变更`
   if (task.total != null) {
-    const retry = task.library_retries ? ` · 库重试 ${task.library_retries}` : ''
+    let retryCount = 0
+    if (typeof task.library_retries === 'number') {
+      retryCount = task.library_retries
+    } else if (task.library_retries && typeof task.library_retries === 'object') {
+      const libId = task.libraries?.[task.library_index ?? 0]?.id
+      if (libId && typeof task.library_retries[libId] === 'number') {
+        retryCount = task.library_retries[libId]
+      } else {
+        for (const value of Object.values(task.library_retries)) {
+          if (typeof value === 'number' && Number.isFinite(value)) retryCount += value
+        }
+      }
+    }
+    const retry = retryCount > 0 ? ` · 库重试 ${retryCount}` : ''
     return `当前库 ${task.offset || 0} / ${task.total}${retry}`
   }
   if (task.phase === 'identity') return `已核对 ${task.identity_done || 0} 个目标`
   return task.pass_number ? `第 ${task.pass_number} 遍` : ''
+}
+
+const ACTIVE_SUB_STATES = new Set(['R', 'N', '订阅中', '下载中', '洗版中', '已订阅', 'ACTIVE', 'SUBSCRIBED', 'DOWNLOADING', 'RUNNING'])
+export function isSubscriptionActiveState(state: unknown): boolean {
+  return ACTIVE_SUB_STATES.has(String(state || '').trim().toUpperCase())
 }
 
 export function subscriptionStateLabel(state: unknown): string {
@@ -163,6 +184,25 @@ export function subscriptionStateLabel(state: unknown): string {
     R: '订阅中', N: '新建', P: '等待中', S: '已暂停',
   }
   return map[key] || (key || '未知')
+}
+
+export const DIAGNOSTIC_LABELS: Record<string, string> = {
+  SEASON_NOT_IN_TMDB: '季号与 TMDB 不符',
+  NUMBERING_SUSPECT: '季集编号异常',
+  IDENTITY_SCOPE_UNVERIFIED: '库内含未识别条目',
+  METADATA_INCOMPLETE: '元数据待补全',
+  COVERAGE_INCOMPLETE: '尚未全库复查',
+  TARGET_RECHECK_REQUIRED: '待复查确认',
+}
+
+export function diagnosticSummary(codes?: string[]): string {
+  if (!Array.isArray(codes) || !codes.length) return ''
+  const labels: string[] = []
+  for (const code of codes) {
+    const label = DIAGNOSTIC_LABELS[code]
+    if (label && !labels.includes(label)) labels.push(label)
+  }
+  return labels.join('、')
 }
 
 export function subscriptionRangeText(sub: CatalogItem): string {

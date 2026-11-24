@@ -469,6 +469,9 @@ function isHanzi(code: number): boolean {
   return (code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)
 }
 
+const PINYIN_CACHE_MAX = 8192
+const PINYIN_CACHE = new Map<string, string>()
+
 /**
  * Return space-separated searchable pinyin tokens for Chinese text:
  * - continuous full pinyin (`liulangdiqiu`)
@@ -479,6 +482,8 @@ function isHanzi(code: number): boolean {
 export function pinyinTokens(text: unknown): string {
   const raw = String(text ?? '')
   if (!raw) return ''
+  const cached = PINYIN_CACHE.get(raw)
+  if (cached !== undefined) return cached
   let hasHanzi = false
   const fullParts: string[] = []
   const spacedParts: string[] = []
@@ -526,8 +531,16 @@ export function pinyinTokens(text: unknown): string {
       spacedParts.push(' ')
     }
   }
-  if (!hasHanzi) return ''
-  const tokens = [fullParts.join(''), initials.join(''), spacedParts.join(' ')]
-  if (hasAlt) tokens.push(altFullParts.join(''), altInitials.join(''))
-  return tokens.filter(Boolean).join(' ')
+  let result = ''
+  if (hasHanzi) {
+    const tokens = [fullParts.join(''), initials.join(''), spacedParts.join(' ')]
+    if (hasAlt) tokens.push(altFullParts.join(''), altInitials.join(''))
+    result = tokens.filter(Boolean).join(' ')
+  }
+  if (PINYIN_CACHE.size >= PINYIN_CACHE_MAX) {
+    const oldest = PINYIN_CACHE.keys().next().value
+    if (oldest !== undefined) PINYIN_CACHE.delete(oldest)
+  }
+  PINYIN_CACHE.set(raw, result)
+  return result
 }

@@ -94,9 +94,12 @@ class ScanScheduler:
         active = self.store.get('state', 'active')
         if not active:
             return None
-        tasks = self.store.list_all('tasks')
-        if any(t.get('state') in ('QUEUED', 'RUNNING', 'PAUSED') for t in tasks):
-            return None
+        if hasattr(self.store, 'has_active_task'):
+            if self.store.has_active_task(('QUEUED', 'RUNNING', 'PAUSED')):
+                return None
+        else:
+            if any(t.get('state') in ('QUEUED', 'RUNNING', 'PAUSED') for t in self.store.list_all('tasks')):
+                return None
         if _quiet(self.config):
             return None
         now = datetime.now(timezone.utc)
@@ -110,6 +113,7 @@ class ScanScheduler:
         authoritative = self.store.get('state', 'reconcile_required', {}) or {}
         if authoritative.get('required'):
             if authoritative.get('reason') == 'TARGET_REFRESH_METADATA_PENDING':
+                tasks = self.store.list_all('tasks')
                 active_task = next((task for task in tasks
                                     if task.get('generation') == active['generation']), None)
                 if active_task and any(error.get('work') for error in active_task.get('errors', [])):

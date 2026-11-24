@@ -22,6 +22,8 @@ const emit = defineEmits<{
   (e: 'clear-selection'): void
   (e: 'clear-filters'): void
   (e: 'recent-years', count: number): void
+  (e: 'almost-complete'): void
+  (e: 'export-gaps'): void
 }>()
 
 const moreFilters = ref(false)
@@ -129,6 +131,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
       <div class="mg-year-presets">
         <button type="button" @click="emit('recent-years', 5)">近 5 年</button>
         <button type="button" @click="emit('recent-years', 10)">近 10 年</button>
+        <button type="button" @click="emit('almost-complete')">差一步凑齐</button>
       </div>
       <label>缺口性质
         <select v-model="preferences.gapFilter">
@@ -180,6 +183,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
       <button type="button" :disabled="!mutationsReady" @click="emit('invert')">反选</button>
       <button v-if="selectedCount" type="button" @click="emit('clear-selection')">清空选择</button>
       <button type="button" @click="emit('clear-filters')">清空筛选</button>
+      <button type="button" :disabled="!displayCount || catalogPreview" @click="emit('export-gaps')">导出清单</button>
       <span class="mg-spacer"></span>
       <small>报告 {{ observedAt ? new Date(observedAt).toLocaleString() : '尚未生成' }}</small>
     </div>
@@ -226,7 +230,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
 .mg-more-filters label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--mg-muted); }
 .mg-more-filters label.mg-inline-check { flex-direction: row; align-items: center; }
 .mg-more-filters input:not([type=checkbox]), .mg-more-filters select { width: 100%; box-sizing: border-box; }
-.mg-year-presets { display: flex; gap: 6px; align-items: flex-end; }
+.mg-year-presets { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; }
 .mg-filter-note { grid-column: 1 / -1; margin: 0; font-size: 12px; color: var(--mg-muted); }
 .mg-read-error { color: var(--mg-error); margin: 8px 0 0; font-size: 13px; }
 .mg-pills { display: flex; gap: 7px; flex-wrap: wrap; margin: 12px 0 10px; }

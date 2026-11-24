@@ -4,12 +4,20 @@ permissions:
   contents: read
 jobs:
   offline:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python-version: '3.14'
+          - os: ubuntu-latest
+            python-version: '3.12'
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: ${{ matrix.python-version }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -26,10 +34,12 @@ jobs:
         working-directory: frontend/mediagaps
       - run: pnpm run check:css
         working-directory: frontend/mediagaps
+      - run: git diff --exit-code plugins.v3/mediagaps/dist/index.html
       - run: python scripts/check_release.py
       - run: python scripts/package_plugin.py
       - run: python scripts/package.py
       - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
         with:
           name: mediagaps-release-bundles
           path: dist/MediaGaps-*.zip*

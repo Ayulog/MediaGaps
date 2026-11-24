@@ -413,6 +413,98 @@ try {
     assert.match(mounted.element.textContent, /发现新增确定缺口时发送 MoviePilot 通知/)
   })
 
+  await check('v0.5.1 workbench: paused sub badge, backdrop close, ignore pinyin search, suspect details & numeric defaults', async () => {
+    const pausedTvCard = {
+      key: 'tv:701:1', media_source: 'themoviedb', media_type: 'tv', media_id: '701',
+      title: '测试剧集', original_title: 'Test Show', season: 1, year: 2022,
+      poster: '/p.jpg', vote_average: 7.5, vote_count: 80, ignored: false, covered: false,
+      library_ids: ['lib-tv'], subscription_ids: [],
+      subscriptions: [{ id: 88, state: 'S', best_version: 0, season: 1 }],
+      missing_episodes: [1], unverified_episodes: [], future_episodes: [], movies: [],
+      summary: { expected: 2, owned: 1, missing: 1, unverified: 0, future: 0, completion: 0.5, actionable: 1 },
+      actionable_targets: [{ key: 'tv:701:1', media_source: 'themoviedb', media_type: 'tv', media_id: '701', season: 1, title: '测试剧集' }],
+    }
+    const rulesFixture = [
+      { id: 'r1', kind: 'collection', kind_label: '合集/电影', target: 'collection:99', display_title: '复仇者联盟合集', year: 2012, active: true },
+      { id: 'r2', kind: 'title', kind_label: '整部作品', target: 'themoviedb:movie:12', display_title: '测试电影', year: 2020, active: true },
+    ]
+    let savedConfig = null
+    mount({
+      get: route => {
+        if (route === 'reports/catalog' || route.startsWith('reports/catalog?')) {
+          return envelope({ ...synthetic(1), presentation_version: 2, items: [pausedTvCard] })
+        }
+        if (route === 'reports/presentation') return envelope({})
+        if (decodeURIComponent(route) === 'reports/groups/tv:701:1') {
+          return envelope({
+            key: 'tv:701:1',
+            rows: [
+              { key: 'themoviedb:tv:701:1:1', episode: 1, inventory_state: 'missing', eligibility: 'eligible' },
+              { key: 'themoviedb:tv:701:1:2', episode: 2, inventory_state: 'unverified', eligibility: 'eligible', diagnostic_codes: ['SEASON_NOT_IN_TMDB'] },
+            ],
+          })
+        }
+        if (route === 'ignore-rules') return envelope(rulesFixture)
+        if (route === 'diagnostics/suspects') {
+          return envelope({
+            diagnostics_total: 1,
+            code_labels: { SERIES_IDENTITY_UNVERIFIED: '整剧身份无法关联' },
+            summary: { identity_roots: 1, numbering_roots: 0 },
+            groups: [{
+              id: 'identity:series:s1', label: '身份疑点', title: '疑点剧集', year: 2021, tmdb: '999',
+              libraries: ['剧集库'], affected_seasons: [2], reason: '缺少 TMDB ID',
+              suggestion: '请在 Emby 中补全 TMDB ID',
+              members: [{ item_id: 'item-42', type: 'Episode', title: 'S02E01', season: 2, episode: 1, diagnostic_code: 'SERIES_IDENTITY_UNVERIFIED' }],
+            }],
+          })
+        }
+        if (route === 'reports/validation') return envelope({ library_count: 1, inventory_items: 10, metadata_complete: true, count_invariant: true })
+        if (route === 'settings') return envelope({ config: { enabled: true, emby_server: '', excluded_libraries: [], emby_rpm: 60 }, revision: 'rev-1' })
+        return undefined
+      },
+      post: (route, body) => {
+        if (route === 'settings') { savedConfig = body.config; return envelope({ config: body.config, revision: 'rev-2' }) }
+        throw new Error(`Unexpected POST ${route}`)
+      },
+    })
+    await settle()
+
+    // Paused subscription badge uses amber rather than green, episode unverified reason displays, and backdrop click closes dialog
+    await click('详情', mounted.element.querySelector('.mg-card'))
+    const dialog = mounted.element.querySelector('dialog')
+    const subRow = dialog.querySelector('.mg-sub-row')
+    assert.ok(subRow.querySelector('.mg-badge-amber'))
+    assert.equal(subRow.querySelector('.mg-badge-green'), null)
+    assert.match(dialog.textContent, /季号与 TMDB 不符/)
+    dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await settle()
+    assert.equal(mounted.element.querySelector('.mg-dialog-body'), null)
+
+    // IgnoreTab supports pinyin search
+    await click('已忽略')
+    const ignInput = mounted.element.querySelector('input[aria-label="搜索忽略规则"]')
+    ignInput.value = 'fczlm'
+    ignInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+    assert.equal(mounted.element.querySelectorAll('.mg-rule').length, 1)
+    assert.match(mounted.element.querySelector('.mg-rule').textContent, /复仇者联盟合集/)
+
+    // SettingsTab renders suspect Chinese code labels & refills cleared numeric fields on save
+    await click('扫描与设置')
+    await click('加载疑点与核验')
+    assert.match(mounted.element.textContent, /请在 Emby 中补全 TMDB ID/)
+    assert.match(mounted.element.textContent, /#item-42/)
+    assert.match(mounted.element.textContent, /整剧身份无法关联/)
+    assert.match(mounted.element.textContent, /剧集库/)
+    const rpmInput = [...mounted.element.querySelectorAll('.mg-settings-grid label')]
+      .find(l => l.textContent.includes('Emby RPM')).querySelector('input')
+    rpmInput.value = ''
+    rpmInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+    await click('保存并重新加载')
+    assert.equal(savedConfig.emby_rpm, 60)
+  })
+
   await check('older running backend serves individual cards from MoviePilot metadata', async () => {
     const flag = process.argv.indexOf('--artwork-fixture')
     const movie = { key:'themoviedb:movie:14620', media_source:'themoviedb', media_type:'movie', media_id:'14620',

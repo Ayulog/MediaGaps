@@ -214,7 +214,11 @@ function aggregateSeasons(seasons: CatalogItem[]): CatalogItem {
   const first = ordered[0]
   const sum: CatalogItem = { expected: 0, owned: 0, missing: 0, unverified: 0, actionable: 0, covered: 0, future: 0, unknown_date: 0 }
   for (const season of ordered) for (const key of Object.keys(sum)) sum[key] += season.summary?.[key] || 0
-  sum.completion = sum.expected > 0 && ordered.every(s => typeof s.summary?.completion === 'number')
+  const allSeasonsVerified = ordered.every(s =>
+    !s.metadata_stale && !(s.summary?.unverified > 0) &&
+    ((s.summary?.expected || 0) === 0 || typeof s.summary?.completion === 'number')
+  )
+  sum.completion = sum.expected > 0 && allSeasonsVerified
     ? sum.owned / sum.expected : null
   const gaps = ordered.filter(s => gapCount(s) > 0)
   return {
@@ -248,6 +252,8 @@ function movieUnit(movie: CatalogItem, collection: CatalogItem): CatalogItem {
   }
 }
 
+const PREPARED_CACHE = new WeakMap<CatalogItem, CatalogItem>()
+
 /** Build once per catalog/type/group change; search text is not rebuilt on each keystroke. */
 export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = true): CatalogItem[] {
   let base: CatalogItem[] = items.filter(item => !item.ignored && !item.historical)
@@ -272,6 +278,8 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
     base = rest
   }
   return base.map(item => {
+    const cached = PREPARED_CACHE.get(item)
+    if (cached) return cached
     const isCollection = item.media_type === 'movie' && !item.isMovieUnit
     const indexedMovies = isCollection
       ? (item.movies || []).map((m: CatalogItem) => ({
@@ -279,7 +287,7 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
           _search: searchDoc([m.title, m.original_title], [m.media_id, m.year]),
         }))
       : item.movies
-    return {
+    const prepared: CatalogItem = {
       ...item,
       ...(isCollection ? {
         ...collectionOrdering(indexedMovies || []),
@@ -299,6 +307,8 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
         ],
       ),
     }
+    PREPARED_CACHE.set(item, prepared)
+    return prepared
   })
 }
 
@@ -450,4 +460,81 @@ export function chunkTargets<T>(items: T[], size = 20): T[][] {
   const chunks: T[][] = []
   for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size))
   return chunks
+}
+
+function csvCell(value: unknown): string {
+  let text = value === null || value === undefined ? '' : String(value)
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`
+  return text
+}
+
+function csvEpRanges(values: number[]): string {
+  const nums = Array.from(new Set((values || []).map(Number).filter(n => Number.isFinite(n)))).sort((a, b) => a - b)
+  if (!nums.length) return ''
+  const parts: string[] = []
+  let start = nums[0]
+  let prev = nums[0]
+  const push = (a: number, b: number) => parts.push(a === b ? `E${String(a).padStart(2, '0')}` : `E${String(a).padStart(2, '0')}-E${String(b).padStart(2, '0')}`)
+  for (const n of nums.slice(1)) {
+    if (n === prev + 1) { prev = n; continue }
+    push(start, prev); start = n; prev = n
+  }
+  push(start, prev)
+  return parts.join(', ')
+}
+
+function csvGapSummary(item: CatalogItem): string {
+  if (item.isTvGroup) {
+    const parts = (item.seasons || [])
+      .filter((s: CatalogItem) => (s.summary?.missing || 0) + (s.summary?.unverified || 0) > 0)
+      .map((s: CatalogItem) => {
+        const bits: string[] = []
+        if (s.summary?.missing) bits.push(`缺${s.summary.missing}`)
+        if (s.summary?.unverified) bits.push(`待核实${s.summary.unverified}`)
+        return `S${String(s.season ?? 0).padStart(2, '0')} ${bits.join('/')}`
+      })
+    if (parts.length) return parts.join('; ')
+    return item.summary?.future ? `未播 ${item.summary.future} 集` : '完整'
+  }
+  if (item.media_type === 'tv') {
+    const parts: string[] = []
+    if ((item.missing_episodes || []).length) parts.push(`缺 ${csvEpRanges(item.missing_episodes)}`)
+    if ((item.unverified_episodes || []).length) parts.push(`待核实 ${csvEpRanges(item.unverified_episodes)}`)
+    if ((item.future_episodes || []).length) parts.push(`未播 ${csvEpRanges(item.future_episodes)}`)
+    return parts.join('; ') || '完整'
+  }
+  if (item.isMovieUnit) {
+    if (item.eligibility === 'future') return `即将上映${item.date ? ` ${item.date}` : ''}`
+    if (item.inventory_state === 'missing') return '缺失'
+    if (item.inventory_state === 'unverified') return '待核实'
+    return '已拥有'
+  }
+  const missing = (item.movies || []).filter((m: CatalogItem) => m.inventory_state !== 'owned' && !m.ignored && m.eligibility === 'eligible')
+  if (missing.length) return missing.map((m: CatalogItem) => `《${m.title}》${m.year ? `(${m.year})` : ''}`).join('; ')
+  const future = (item.movies || []).filter((m: CatalogItem) => !m.ignored && m.eligibility === 'future')
+  if (future.length) return `即将上映：${future.map((m: CatalogItem) => `《${m.title}》`).join('; ')}`
+  return '完整'
+}
+
+export function formatCatalogCsv(items: CatalogItem[]): string {
+  const header = ['类型', '标题', '原名', '年份', '季', '应有', '已拥有', '确定缺失', '待核实', '即将上映', '完整率', '缺口详情', '订阅状态', 'TMDB_ID']
+  const lines = [header.map(csvCell).join(',')]
+  for (const item of items || []) {
+    const s = item.summary || {}
+    const kind = item.isMovieUnit ? '电影' : item.media_type === 'movie' ? '电影合集' : item.isTvGroup ? '电视剧(多季)' : '电视剧'
+    const year = item.collectionYear ?? item.year ?? ''
+    const season = item.isTvGroup
+      ? (item.seasons || []).map((row: CatalogItem) => row.season).filter((n: unknown) => n != null).join('/')
+      : (item.season ?? '')
+    const completion = typeof s.completion === 'number' ? `${Math.round(s.completion * 100)}%` : '待核实'
+    const sub = subscriptionState(item)
+    const subLabel = sub === 'full' ? '已订阅' : sub === 'partial' ? '部分订阅' : '未订阅'
+    lines.push([
+      kind, item.title || item.key || '', item.original_title || '', year, season,
+      s.expected ?? 0, s.owned ?? 0, s.missing ?? 0, s.unverified ?? 0, s.future ?? 0,
+      completion, csvGapSummary(item), subLabel, item.media_id ?? '',
+    ].map(csvCell).join(','))
+  }
+  return '\uFEFF' + lines.join('\r\n')
 }

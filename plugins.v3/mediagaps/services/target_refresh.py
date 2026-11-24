@@ -153,8 +153,11 @@ class TargetRefresh:
                 if group_changed:
                     grp['library_ids'] = sorted(libs)
                     grp['historical'] = False
-                    grp['summary'] = summary(grp['rows'], active.get('metadata_complete', False),
-                                             active.get('coverage') == 'complete')
+                    grp['summary'] = summary(
+                        grp['rows'],
+                        not bool(active.get('partial')) and not bool(grp.get('metadata_stale')),
+                        active.get('coverage') == 'complete',
+                    )
                     tx.put('groups:' + gen, gkey, grp)
             if patched:
                 all_groups = tx.list_all('groups:' + gen)

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
-  chunkTargets, singleMovieCard, subscriptionState, parseSearchQuery } from '../src/catalog.ts'
+  chunkTargets, singleMovieCard, subscriptionState, parseSearchQuery, formatCatalogCsv } from '../src/catalog.ts'
+import { taskKindLabel, taskPhase, taskProgress, isSubscriptionActiveState, diagnosticSummary } from '../src/formatters.ts'
 import { pinyinTokens } from '../src/pinyin.ts'
 import { client, PluginApiError } from '../src/api.ts'
 import { createRefreshCoordinator } from '../src/refresh-coordinator.ts'
@@ -335,4 +336,68 @@ test('pinyin, original_title, multi-term AND and -exclude search work across tit
   const norm = normalizePreferences({ statusFilter: 'future', libraryFilter: 'lib-movies' })
   assert.equal(norm.statusFilter, 'future')
   assert.equal(norm.libraryFilter, 'lib-movies')
+})
+
+test('formatters handle dirty_step, library_retries objects without [object Object], and subscription state', () => {
+  assert.equal(taskKindLabel('metadata_retry'), '元数据重试')
+  assert.equal(taskKindLabel('report_rebuild'), '重算报告')
+  assert.equal(taskPhase({ phase: 'dirty_step' }), '更新变更目标')
+  assert.equal(taskPhase({ phase: 'dirty_finish' }), '汇总增量报告')
+  assert.equal(taskPhase({ phase: 'poll_done' }), '完成变更轮询')
+  assert.equal(taskProgress({ phase: 'dirty_step', dirty_done: 3, dirty_count: 8 }), '已处理 3 / 8 个变更')
+
+  const emptyRetryText = taskProgress({
+    phase: 'recheck_inventory', offset: 100, total: 200,
+    libraries: [{ id: 'lib1' }], library_index: 0, library_retries: {},
+  })
+  assert.equal(emptyRetryText, '当前库 100 / 200')
+  assert.ok(!emptyRetryText.includes('[object Object]'))
+
+  const withRetryText = taskProgress({
+    phase: 'recheck_inventory', offset: 100, total: 200,
+    libraries: [{ id: 'lib1' }], library_index: 0, library_retries: { lib1: 2 },
+  })
+  assert.equal(withRetryText, '当前库 100 / 200 · 库重试 2')
+
+  assert.equal(isSubscriptionActiveState('R'), true)
+  assert.equal(isSubscriptionActiveState('订阅中'), true)
+  assert.equal(isSubscriptionActiveState('S'), false)
+  assert.equal(isSubscriptionActiveState('已暂停'), false)
+})
+
+test('withPresentation preserves unchanged references, prepareCatalog caches items, and CSV exports safely', () => {
+  const s1 = season(10, 1, { title: '绝命毒师' })
+  const s2 = season(11, 1, { title: '=HYPERLINK("http://evil")' })
+  const unchanged = withPresentation([s1, s2], { 'tv:10': { poster: '/p10.jpg', vote_average: 9.1, vote_count: 100 } })
+  assert.notEqual(unchanged[0], s1)
+  assert.equal(unchanged[1], s2)
+
+  const preparedA = prepareCatalog([s1, s2], 'all', true)
+  const preparedB = prepareCatalog([s1, s2], 'all', true)
+  assert.equal(preparedA[0], preparedB[0])
+  assert.equal(preparedA[1], preparedB[1])
+
+  const csv = formatCatalogCsv(preparedA)
+  assert.ok(csv.startsWith('\uFEFF类型,标题,原名,年份,季,'))
+  assert.ok(csv.includes('绝命毒师'))
+  assert.ok(csv.includes("'=HYPERLINK"))
+})
+
+test('aggregateSeasons keeps verified completion across future seasons, blocks stale groups, and formats diagnostics', () => {
+  const mixed = prepareCatalog([
+    season(50, 1, { summary: { expected: 10, owned: 10, missing: 0, unverified: 0, future: 0, completion: 1 } }),
+    season(50, 2, { summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 8, completion: null }, actionable_targets: [] }),
+  ], 'tv', true)[0]
+  assert.equal(mixed.summary.completion, 1)
+
+  const stale = prepareCatalog([
+    season(51, 1, { metadata_stale: true, summary: { expected: 10, owned: 10, missing: 0, unverified: 0, future: 0, completion: null } }),
+    season(51, 2, { summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 4, completion: null } }),
+  ], 'tv', true)[0]
+  assert.equal(stale.summary.completion, null)
+
+  assert.equal(
+    diagnosticSummary(['SEASON_NOT_IN_TMDB', 'NUMBERING_SUSPECT', 'SEASON_NOT_IN_TMDB', 'TARGET_RECHECK_REQUIRED']),
+    '季号与 TMDB 不符、季集编号异常、待复查确认',
+  )
 })

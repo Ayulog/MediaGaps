@@ -49,6 +49,26 @@ const serverOptions = computed(() => {
   }
   return list
 })
+
+const NUMERIC_DEFAULTS: Record<string, number> = {
+  movie_buffer_days: 1, tv_buffer_days: 1, emby_page_size: 200, emby_rpm: 60,
+  tmdb_rpm: 30, tmdb_concurrency: 2, poll_minutes: 15, poll_overlap_minutes: 5,
+  reconcile_cycle_days: 7, cache_size_mib: 256, keep_generations: 5,
+  idempotency_keep_days: 7, multi_episode_limit: 100, time_slice_seconds: 30,
+  mp_overlay_ttl_seconds: 60,
+}
+
+function onSaveSettings() {
+  if (props.settingsDraft) {
+    for (const [key, fallback] of Object.entries(NUMERIC_DEFAULTS)) {
+      const val = props.settingsDraft[key]
+      if (val === '' || val === null || val === undefined || typeof val !== 'number' || !Number.isFinite(val)) {
+        props.settingsDraft[key] = fallback
+      }
+    }
+  }
+  emit('save-settings')
+}
 </script>
 
 <template>
@@ -150,7 +170,7 @@ const serverOptions = computed(() => {
         <label>宿主状态缓存秒 <input v-model.number="settingsDraft.mp_overlay_ttl_seconds" type="number" min="0" max="600"></label>
       </div>
       <div class="mg-toolbar">
-        <button type="button" class="mg-primary" :disabled="loading" @click="emit('save-settings')">保存并重新加载</button>
+        <button type="button" class="mg-primary" :disabled="loading" @click="onSaveSettings">保存并重新加载</button>
         <span class="mg-spacer"></span>
         <small class="mg-muted">当前修订 {{ settingsRevision }}</small>
       </div>
@@ -181,11 +201,34 @@ const serverOptions = computed(() => {
           {{ suspects.diagnostics_total }} 条诊断 · {{ suspects.summary?.identity_roots || 0 }} 个身份根 ·
           {{ suspects.summary?.numbering_roots || 0 }} 个编号根
         </p>
-        <article v-for="group in suspects.groups || []" :key="group.id" class="mg-task">
-          <div>
-            <b>{{ group.title || group.root_item_id }}</b> · {{ group.label }}
-            <p>{{ group.reason }}</p>
+        <article v-for="group in suspects.groups || []" :key="group.id" class="mg-suspect-card">
+          <div class="mg-suspect-head">
+            <b>{{ group.title || group.root_item_id }}</b>
+            <span v-if="group.year" class="mg-muted">({{ group.year }})</span>
+            <span class="mg-suspect-tag">{{ group.label }}</span>
+            <span v-if="group.tmdb" class="mg-muted">TMDB {{ group.tmdb }}</span>
+            <span v-for="lib in group.libraries || []" :key="lib" class="mg-suspect-tag">{{ lib }}</span>
+            <span v-if="(group.affected_seasons || []).length" class="mg-muted">
+              涉及 {{ group.affected_seasons.map((s: number) => `S${String(s).padStart(2, '0')}`).join('、') }}
+            </span>
           </div>
+          <p>{{ group.reason }}</p>
+          <p v-if="group.suggestion" class="mg-suspect-suggestion">建议：{{ group.suggestion }}</p>
+          <details v-if="(group.members || []).length" class="mg-suspect-members">
+            <summary>查看异常条目 ({{ group.members.length }})</summary>
+            <ul>
+              <li v-for="m in group.members.slice(0, 20)" :key="`${m.diagnostic_code}-${m.item_id}`">
+                <code>#{{ m.item_id }}</code>
+                <span>{{ m.type || 'Item' }}</span>
+                <b v-if="m.title">{{ m.title }}</b>
+                <span v-if="m.season != null || m.episode != null">
+                  {{ m.season != null ? `S${String(m.season).padStart(2, '0')}` : '' }}{{ m.episode != null ? `E${String(m.episode).padStart(2, '0')}` : '' }}
+                </span>
+                <span class="mg-muted">· {{ (suspects.code_labels || {})[m.diagnostic_code] || m.diagnostic_code }}</span>
+              </li>
+            </ul>
+            <small v-if="group.members.length > 20" class="mg-muted">仅显示前 20 条，完整明细请导出诊断包。</small>
+          </details>
         </article>
       </template>
       <p class="mg-muted">诊断信息只用于排查，不影响缺口列表和日常操作。</p>
@@ -241,4 +284,19 @@ const serverOptions = computed(() => {
 .mg-span-full { grid-column: 1 / -1; }
 .mg-advanced summary { cursor: pointer; font-weight: 700; color: var(--mg-muted); }
 .mg-advanced h3 { margin-top: 14px; }
+.mg-suspect-card { border-top: 1px solid var(--mg-border); padding: 10px 0; }
+.mg-suspect-card:first-of-type { border-top: 0; }
+.mg-suspect-card p { margin: 4px 0 0; font-size: 13px; color: var(--mg-muted); }
+.mg-suspect-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.mg-suspect-head b { color: var(--mg-text); }
+.mg-suspect-tag {
+  display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 8px;
+  font-size: 11px; font-weight: 700; color: var(--mg-accent); background: var(--mg-accent-soft);
+}
+.mg-suspect-suggestion { color: var(--mg-text) !important; font-size: 12px !important; }
+.mg-suspect-members { margin-top: 6px; font-size: 12px; color: var(--mg-muted); }
+.mg-suspect-members summary { font-weight: 600; }
+.mg-suspect-members ul { margin: 6px 0 4px; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.mg-suspect-members li { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mg-suspect-members code { font-family: monospace; color: var(--mg-accent); }
 </style>

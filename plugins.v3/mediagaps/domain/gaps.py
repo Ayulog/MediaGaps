@@ -1,14 +1,19 @@
 from .models import Unit, eligibility
 
 
-def report_units(expected, inventory, today, buffer_days=1, metadata_complete=True, verified_absent=(), ignored=(), covered=()):
+def report_units(expected, inventory, today, buffer_days=1, metadata_complete=True, verified_absent=(), ignored=(), covered=(), season_mismatch_titles=()):
     """Negative evidence requires coverage AND target recheck, even after a stable-looking offset scan."""
     expected = {unit: info for unit, info in expected}
     absent, ignored, covered = set(verified_absent), set(ignored), set(covered)
+    prior_uncertain_titles = set(inventory.uncertain_titles)
+    mismatch_titles = set(season_mismatch_titles or ())
+    if mismatch_titles:
+        inventory.uncertain_titles.update(mismatch_titles)
+    expected_tv_seasons = {(u.title, u.season) for u in expected if u.title.media_type == 'tv'}
     # Out-of-range episodes taint their whole season; do not silently ignore them.
     for unit in inventory.evidence:
         if unit.title.media_type == 'tv' and unit not in expected:
-            if any(u.title == unit.title and u.season == unit.season for u in expected):
+            if (unit.title, unit.season) in expected_tv_seasons:
                 inventory.uncertain_seasons.add((unit.title.key, unit.season))
     rows = []
     for unit, info in sorted(expected.items()):
@@ -22,7 +27,8 @@ def report_units(expected, inventory, today, buffer_days=1, metadata_complete=Tr
             if not metadata_complete: reasons.append('METADATA_INCOMPLETE')
             if not inventory.complete: reasons.append('COVERAGE_INCOMPLETE')
             if unit.title.media_type in inventory.uncertain_types: reasons.append('IDENTITY_SCOPE_UNVERIFIED')
-            if unit.title.key in inventory.uncertain_titles or (unit.title.key,unit.season) in inventory.uncertain_seasons:
+            if unit.title.key in mismatch_titles: reasons.append('SEASON_NOT_IN_TMDB')
+            if unit.title.key in prior_uncertain_titles or (unit.title.key, unit.season) in inventory.uncertain_seasons:
                 reasons.append('NUMBERING_SUSPECT')
             if unit.key not in absent: reasons.append('TARGET_RECHECK_REQUIRED')
         rows.append({'key': unit.key, 'media_source': unit.title.media_source,
@@ -58,22 +64,53 @@ def missing_seasons(rows):
     return [key for key, members in seasons.items() if members and all(r['inventory_state'] == 'missing' for r in members)]
 
 
-def is_ignored(row, rules, group_key=None):
-    for rule in rules:
-        if not rule.get('active', True):
-            continue
-        if rule['kind'] == 'collection' and rule['target'] == group_key:
+class CompiledRules:
+    """Pre-indexed active ignore rules for O(1) per-row lookups."""
+
+    def __init__(self, rules):
+        self.collection = set()
+        self.season = set()
+        self.title = set()
+        self.unit = set()
+        self.diagnostic = set()
+        buckets = {
+            'collection': self.collection,
+            'season': self.season,
+            'title': self.title,
+            'unit': self.unit,
+            'diagnostic': self.diagnostic,
+        }
+        for rule in rules or ():
+            if not rule.get('active', True):
+                continue
+            bucket = buckets.get(rule.get('kind'))
+            target = rule.get('target')
+            if bucket is not None and target is not None:
+                bucket.add(target)
+
+    def is_row_ignored(self, row, group_key=None):
+        if group_key is not None and group_key in self.collection:
             return True
-        if rule['kind'] == 'diagnostic':
-            continue
+        if not (self.title or self.unit or self.season):
+            return False
         title = f"{row['media_source']}:{row['media_type']}:{row['media_id']}"
-        candidates = {'title': title, 'unit': row['key'], 'season': f"{title}:{row['season']}"}
-        if candidates.get(rule['kind']) == rule['target']:
+        if title in self.title or row['key'] in self.unit:
             return True
-    return False
+        return f"{title}:{row['season']}" in self.season
+
+    def ignored_diagnostics(self, row):
+        if not self.diagnostic:
+            return []
+        return sorted(code for code in row.get('diagnostic_codes', ()) if code in self.diagnostic)
+
+
+def compile_rules(rules):
+    return rules if isinstance(rules, CompiledRules) else CompiledRules(rules)
+
+
+def is_ignored(row, rules, group_key=None):
+    return compile_rules(rules).is_row_ignored(row, group_key)
 
 
 def ignored_diagnostics(row, rules):
-    active = {rule['target'] for rule in rules
-              if rule.get('active', True) and rule.get('kind') == 'diagnostic'}
-    return sorted(code for code in row.get('diagnostic_codes', []) if code in active)
+    return compile_rules(rules).ignored_diagnostics(row)

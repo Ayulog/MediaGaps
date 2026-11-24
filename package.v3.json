@@ -2,7 +2,7 @@
   "MediaGaps": {
     "name": "MediaGaps 媒体缺口",
     "description": "Emby 4.8+ 跨库库存与媒体缺口核对工作台；STRM 与本地统一识别，支持多 Emby 选择、排除库、拼音搜索、单卡复核入库、新增缺口通知与一键补缺订阅",
-    "version": "0.5.0",
+    "version": "0.5.2",
     "icon": "Moviepilot_A.png",
     "author": "MediaGaps",
     "level": 1,
@@ -10,6 +10,8 @@
     "system_version": ">=3.2.5",
     "release": false,
     "history": {
+      "v0.5.2": "解除单卡完整率受全局 metadata_complete 连坐并支持未播新季合并；将 Emby 有而 TMDB 无的正片季号（排除 Season 0）归类为 SEASON_NOT_IN_TMDB（TMDB 无此季号）编号疑点；详情与疑点清单展示中文诊断原因，并递增版本号刷新宿主前端入口缓存；修复 Emby 单卡复核入库与局部增量刷新触发 TARGET_READ_INCOMPLETE 的缺陷（改用 ParentId 分页并兼容 Tmdb/tmdb 大小写与中文错误提示）",
+      "v0.5.1": "全面性能优化与细节修复：SQLite WAL/PRAGMA 与批量 Upsert 提速，规则预编译与单点分组查询，局部增量刷新避免全表扫描并清理单片转合集残留，修复任务进度 [object Object] 与 dirty_step 文案，并发批量补齐海报/评分并增加拼音与预处理缓存；工作台新增差一步凑齐筛选、CSV 缺口清单导出、无限滚动与回到顶部、弹窗遮罩关闭、已忽略拼音搜索、疑点明细展开及更清晰的设置校验提示",
       "v0.5.0": "全面支持 Emby 4.8+ 与 MoviePilot V3 通用契约自检；新增多 Emby 服务器选择、排除媒体库、局部增量刷新、逐库局部重试双遍复查、TMDB 并发拉取、ETag 与批量海报/评分补齐；工作台新增中文拼音/原名/多词与排除搜索、媒体库筛选、即将上映视图、顶部统计卡联动、单卡复核入库、详情订阅明细与单集筛选/忽略、可读已忽略列表与原子批量恢复、新增确定缺口通知推送及暗黑模式设置页",
       "v0.4.4": "目录和详情海报共用 MoviePilot 图片缓存，匹配宿主卡片图片尺寸",
       "v0.4.3": "修复卡片海报，支持 MoviePilot 图片回退和旧报告按需补齐 TMDB 评分",

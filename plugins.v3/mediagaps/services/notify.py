@@ -10,17 +10,15 @@ except Exception:
     import logging
     logger = logging.getLogger('mediagaps')
 
-from ..domain.gaps import is_ignored
+from ..domain.gaps import compile_rules
 from .ledger import utcnow
 from .schedule import _quiet
 
 
 def _missing_unit_map(groups, rules):
     """Return {unit_key: meta} for all non-ignored, non-historical, eligible missing rows."""
-    group_ignored = {
-        r['target'] for r in rules
-        if r.get('active', True) and r.get('kind') in ('collection', 'season')
-    }
+    compiled = compile_rules(rules)
+    group_ignored = compiled.collection | compiled.season
     missing = {}
     for group in groups or ():
         if group.get('historical'):
@@ -30,7 +28,7 @@ def _missing_unit_map(groups, rules):
         for row in group.get('rows') or ():
             if row.get('eligibility') != 'eligible' or row.get('inventory_state') != 'missing':
                 continue
-            if g_ign or is_ignored(row, rules, g_key):
+            if g_ign or compiled.is_row_ignored(row, g_key):
                 continue
             missing[row['key']] = {
                 'key': row['key'],

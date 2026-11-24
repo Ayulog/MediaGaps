@@ -1,4 +1,5 @@
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from typing import Any, Literal
 import time
@@ -16,7 +17,7 @@ except Exception:  # unit-test/offline imports
     logger = logging.getLogger('mediagaps')
 from .config import validate_config
 from .domain.models import DomainError
-from .domain.gaps import summary, is_ignored, ignored_diagnostics
+from .domain.gaps import summary, compile_rules
 from .services.coverage import (active as is_active_sub, _int as cov_int, _episode_covered,
     normal_source, subscription_key, subscription_index)
 from .services.ledger import digest, utcnow
@@ -31,6 +32,21 @@ class Envelope(BaseModel):
     success: bool
     message: str
     data: dict[str, Any]
+
+
+ERROR_MESSAGES = {
+    'TARGET_READ_INCOMPLETE': 'Emby 目标读取不完整，请稍后重试或执行全库复查',
+    'REPORT_REQUIRED': '请先执行一次全库扫描生成缺口报告',
+    'STALE_REPORT': '报告已更新，请刷新页面后重试',
+    'SCOPE_CHANGED': '插件设置或扫描范围已变更，请刷新报告或重新扫描',
+    'UPSTREAM_UNAVAILABLE': '无法连接 Emby 服务器，请检查网络与服务状态',
+    'RATE_LIMITED': 'Emby 或上游接口触发限流，请稍后再试',
+    'UPSTREAM_INVALID_PAGE': 'Emby 返回的数据格式异常，请稍后重试',
+    'UPSTREAM_INVALID_JSON': 'Emby 返回了无效的 JSON 响应',
+    'PLUGIN_DISABLED': '插件当前已禁用，请先在设置中启用',
+    'INVALID_TARGET': '目标媒体标识无效',
+    'STORAGE_UNAVAILABLE': 'Emby 适配器当前不可用',
+}
 
 
 def response(result=None, code='OK', message='', success=True):
@@ -50,7 +66,9 @@ def guarded(fn):
             logger.warning(f'[MediaGaps] api={fn.__name__} status=error code={exc.code} elapsed_ms={int((time.perf_counter()-started)*1000)}')
             if exc.code == 'NOT_FOUND':
                 raise HTTPException(404, '未找到记录')
-            return response(code=exc.code, message=str(exc), success=False)
+            raw_msg = str(exc)
+            msg = ERROR_MESSAGES.get(exc.code, raw_msg) if (not raw_msg or raw_msg == exc.code) else raw_msg
+            return response(code=exc.code, message=msg, success=False)
         except HTTPException:
             raise
         except Exception:
@@ -347,21 +365,21 @@ class API:
         self._invalidate_catalog()
 
     def _prepare_groups(self, groups, active):
-        rules = self.store.list_all('rules')
-        group_rule_targets = {
-            r['target'] for r in rules
-            if r.get('active', True) and r.get('kind') in ('collection', 'season')
-        }
+        compiled = compile_rules(self.store.list_all('rules'))
+        group_rule_targets = compiled.collection | compiled.season
         for group in groups:
             group_ignored = group['key'] in group_rule_targets
             for row in group['rows']:
                 row.setdefault('covered', False)
-                row['ignored'] = group_ignored or is_ignored(row, rules, group['key'])
-                row['diagnostic_ignored'] = ignored_diagnostics(row, rules)
+                row['ignored'] = group_ignored or compiled.is_row_ignored(row, group['key'])
+                row['diagnostic_ignored'] = compiled.ignored_diagnostics(row)
         coverage = getattr(self.plugin, 'coverage', None)
         coverage_info = coverage.overlay(groups, self.plugin.config.get('mp_overlay_ttl_seconds', 60)) if coverage else None
+        inventory_ok = bool(active.get('coverage') == 'complete')
+        partial_report = bool(active.get('partial'))
         for group in groups:
-            group['summary'] = summary(group['rows'], active.get('metadata_complete', False), active.get('coverage') == 'complete')
+            group_meta_ok = not partial_report and not bool(group.get('metadata_stale'))
+            group['summary'] = summary(group['rows'], group_meta_ok, inventory_ok)
         return coverage_info
 
     def _groups(self):
@@ -403,28 +421,50 @@ class API:
         actor(user)
         return response(self.plugin.scanner.cache.presentation_index())
 
-    def _resolve_presentation_key(self, key, active):
+    def _prepare_presentation_lookup(self, key, active):
         if not re.fullmatch(r'(?:movie|collection):[1-9][0-9]{0,11}|tv:[1-9][0-9]{0,11}:[0-9]{1,5}', key):
             return None
         if not active.get('generation') or not self.store.get('groups:' + active['generation'], key):
             return None
         kind, media_id = key.split(':')[:2]
         cache_key = key if kind == 'collection' else f'title:themoviedb:{kind}:{media_id}'
+        return kind, media_id, cache_key
+
+    @staticmethod
+    def _presentation_from_cache(cache, cache_key):
+        record = cache.get_record(cache_key) or {}
+        if cache.current_projection(cache_key, record) and record.get('expires_at', 0) > cache.clock():
+            return cache.presentation(cache_key, record['value'])
+        return None
+
+    @staticmethod
+    def _fetch_presentation_upstream(scanner, kind, media_id):
+        adapter = scanner.metadata_factory()
+        data = adapter.collection(media_id) if kind == 'collection' else adapter.title(kind, media_id)
+        if kind != 'collection' and (str(data.get('id')) != media_id or
+                (kind == 'tv' and not isinstance(data.get('seasons'), list))):
+            raise DomainError('METADATA_PENDING')
+        return data
+
+    def _resolve_presentation_key(self, key, active):
+        spec = self._prepare_presentation_lookup(key, active)
+        if spec is None:
+            return None
+        kind, media_id, cache_key = spec
         scanner = self.plugin.scanner
         cache = scanner.cache
         with self._presentation_lock:
-            record = cache.get_record(cache_key) or {}
-            if cache.current_projection(cache_key, record) and record.get('expires_at', 0) > cache.clock():
-                data = record['value']
-            else:
-                adapter = scanner.metadata_factory()
-                data = adapter.collection(media_id) if kind == 'collection' else adapter.title(kind, media_id)
-                if kind != 'collection' and (str(data.get('id')) != media_id or
-                        (kind == 'tv' and not isinstance(data.get('seasons'), list))):
-                    raise DomainError('METADATA_PENDING')
-                if self._is_current():
-                    cache.put(cache_key, data, 7 * 86400)
-        return cache.presentation(cache_key, data)
+            cached = self._presentation_from_cache(cache, cache_key)
+            if cached is not None:
+                return cached
+        data = self._fetch_presentation_upstream(scanner, kind, media_id)
+        with self._presentation_lock:
+            cached = self._presentation_from_cache(cache, cache_key)
+            if cached is not None:
+                return cached
+            if self._is_current():
+                cache.put(cache_key, data, 7 * 86400)
+            return cache.presentation(cache_key, data)
 
     @guarded
     def presentation_group(self, key: str, user=Depends(get_current_active_superuser)):
@@ -440,20 +480,60 @@ class API:
         """Resolve up to 20 group presentation entries in one call to prevent per-card UI churn."""
         actor(user)
         active = self.store.get('state', 'active') or {}
+        if not active.get('generation'):
+            return response({})
+        scanner = self.plugin.scanner
+        cache = scanner.cache
         merged = {}
-        seen = set()
-        for key in body.keys:
-            if key in seen:
+        miss_by_cache_key = {}
+        for key in dict.fromkeys(body.keys):
+            spec = self._prepare_presentation_lookup(key, active)
+            if spec is None:
                 continue
-            seen.add(key)
+            kind, media_id, cache_key = spec
+            with self._presentation_lock:
+                cached = self._presentation_from_cache(cache, cache_key)
+            if cached is not None:
+                merged.update(cached)
+            elif cache_key not in miss_by_cache_key:
+                miss_by_cache_key[cache_key] = (kind, media_id)
+
+        if not miss_by_cache_key:
+            return response(merged)
+
+        fetched = []
+        if len(miss_by_cache_key) == 1:
+            cache_key, (kind, media_id) = next(iter(miss_by_cache_key.items()))
             try:
-                part = self._resolve_presentation_key(key, active)
-                if part:
-                    merged.update(part)
-            except DomainError:
-                continue
+                fetched.append((cache_key, self._fetch_presentation_upstream(scanner, kind, media_id)))
             except Exception:
-                continue
+                pass
+        else:
+            concurrency = max(1, min(4, int((getattr(self.plugin, 'config', None) or {}).get('tmdb_concurrency', 2))))
+            workers = min(len(miss_by_cache_key), concurrency)
+
+            def _fetch_one(item):
+                c_key, (k, mid) = item
+                try:
+                    return c_key, self._fetch_presentation_upstream(scanner, k, mid)
+                except Exception:
+                    return c_key, None
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for c_key, data in pool.map(_fetch_one, miss_by_cache_key.items()):
+                    if data is not None:
+                        fetched.append((c_key, data))
+
+        if fetched:
+            with self._presentation_lock:
+                for cache_key, data in fetched:
+                    cached = self._presentation_from_cache(cache, cache_key)
+                    if cached is not None:
+                        merged.update(cached)
+                    else:
+                        if self._is_current():
+                            cache.put(cache_key, data, 7 * 86400)
+                        merged.update(cache.presentation(cache_key, data))
         return response(merged)
 
     def warm_catalog(self):
@@ -472,7 +552,7 @@ class API:
         if coverage:
             coverage._load(ttl)
         catalog_rev = int(active.get('catalog_revision', 0))
-        key = ('catalog-v5', self.plugin.context.get('scope_id'), active.get('generation'),
+        key = ('catalog-v6', self.plugin.context.get('scope_id'), active.get('generation'),
                catalog_rev, self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         etag = digest(list(key))[:24]
         if client_etag and client_etag == etag:
@@ -631,6 +711,7 @@ class API:
                 'library_ids': sorted(lib_ids),
                 'historical': bool(group.get('historical')),
                 'ignored': all(r.get('ignored') for r in rows) if rows else False,
+                'metadata_stale': bool(group.get('metadata_stale')),
                 'summary': group['summary'],
                 'covered': group_covered,
                 'subscription_ids': matched_subscription_ids,
@@ -750,23 +831,50 @@ class API:
             self._invalidate_catalog()
         return response(result, 'OK', '已复核入库并更新状态' if result.get('patched') else '暂未在 Emby 中发现新入库副本')
 
+    def _find_unit_row(self, key: str):
+        active = self.store.get('state', 'active')
+        if not active or not active.get('generation'):
+            raise DomainError('NOT_FOUND')
+        gen = active['generation']
+        ns = 'groups:' + gen
+        tv_match = re.fullmatch(r'[^:]+:tv:([1-9][0-9]*):([0-9]+):[1-9][0-9]*', key)
+        if tv_match:
+            group = self.store.get(ns, f'tv:{tv_match.group(1)}:{tv_match.group(2)}')
+            if group:
+                self._prepare_groups([group], active)
+                row = next((r for r in group.get('rows', []) if r.get('key') == key), None)
+                if row:
+                    return row
+        movie_match = re.fullmatch(r'[^:]+:movie:([1-9][0-9]*)', key)
+        if movie_match:
+            single = self.store.get(ns, f'movie:{movie_match.group(1)}')
+            candidates = [single] if single else []
+            if not candidates and hasattr(self.store, 'records_with_prefixes'):
+                for _, grp in self.store.records_with_prefixes(ns, ('collection:',)):
+                    if any(r.get('key') == key for r in (grp.get('rows') or ())):
+                        candidates.append(grp)
+                        break
+            for group in candidates:
+                self._prepare_groups([group], active)
+                row = next((r for r in group.get('rows', []) if r.get('key') == key), None)
+                if row:
+                    return row
+        _, groups, _ = self._groups()
+        for group in groups:
+            for row in group.get('rows', []):
+                if row.get('key') == key:
+                    return row
+        raise DomainError('NOT_FOUND')
+
     @guarded
     def evidence(self, key: str, user=Depends(get_current_active_superuser)):
         actor(user)
-        _, groups, _ = self._groups()
-        for group in groups:
-            for row in group['rows']:
-                if row['key'] == key:
-                    return response(row)
-        raise DomainError('NOT_FOUND')
+        return response(self._find_unit_row(key))
 
     @guarded
     def versions(self, key: str, user=Depends(get_current_active_superuser)):
         actor(user)
-        _, groups, _ = self._groups()
-        row = next((r for g in groups for r in g.get('rows', []) if r.get('key') == key), None)
-        if not row:
-            raise DomainError('NOT_FOUND')
+        row = self._find_unit_row(key)
         adapter = getattr(getattr(self.plugin, 'scanner', None), 'emby_factory', None)
         if adapter is None:
             raise DomainError('STORAGE_UNAVAILABLE')

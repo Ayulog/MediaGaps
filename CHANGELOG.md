@@ -1,5 +1,28 @@
 # 变更记录
 
+## 0.5.2 — 2026-11-24
+
+- **解除单卡完整率全局连坐**：单张卡片按自身元数据是否陈旧与本组待核实数判定完整率，不再因个别剧集存在异常而将全库正常卡片全部显示“完整率待核实”；目录快照缓存键同步升级至 `catalog-v6` 自动重算；同剧多季合并保留已播季完整率（不因含未开播新季被抹为待核实）。
+- **识别 Emby 非 TMDB 正片季号（`SEASON_NOT_IN_TMDB`）**：扫描及疑点视图现可将“Emby 有而 TMDB 无”的正片季号（排除 `Season 0` 特典）直接归类为 **TMDB 无此季号** 编号疑点，避免误触发 `METADATA_PENDING` 阻塞全局元数据完整状态。
+- **修复 Emby 单目标复核入库与局部增量刷新报错（`TARGET_READ_INCOMPLETE`）**：剧集分集查询由无效的 `SeriesId` 改为 `ParentId` 分页读取（兼容失效旧 ID 404 跳过与 `SeriesId` 核验），电影与新剧集查询同时兼容 `Tmdb.<id>,tmdb.<id>` 并遵循排除库隔离；后端接口补充常见 `DomainError` 的中文错误提示兜底。
+- **中文诊断可读性与版本号递增**：分集详情的 `待核实` 条目与高级诊断疑点明细展示中文原因与码名，并递增版本号至 `0.5.2` 以刷新宿主按版本标记 `immutable` 的前端入口缓存。
+
+## 0.5.1 — 2026-11-23
+
+### 存储、扫描与接口性能
+- **SQLite WAL 与批量 Upsert**：初始化连接启用 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000` 与内存临时表；`Transaction.put` 改为单语句 `ON CONFLICT DO UPDATE` 并新增 `put_many`（每批 500 条）与 SQL 内部 `copy_namespace` 零反序列化复制；精简 `CACHED_NS` 并新增零深拷贝 `has_active_task()` 加速心跳与调度检测。
+- **规则预编译与单点查表**：`domain/gaps.py` 预计算 `expected_tv_seasons` 并新增 `CompiledRules` 将每行忽略与诊断匹配降为 $O(1)$；`evidence` 与 `versions` 接口通过 `_find_unit_row` 直接按单位键定位分组，不再全库反序列化与重算。
+- **局部增量刷新修复与任务瘦身**：`_step_dirty` 改为精确查找受影响分组（不再每次全表 `list_all`），并自动清理独立电影归入合集后同代残留的孤儿 `movie:{id}` 分组；任务结束后剥离 `poll_seen` / `dirty_old_groups` / `dirty_new_groups` / `metadata_enqueued` 等大型中间状态；`presentation_batch` 将未命中 TMDB 请求移出 `_presentation_lock` 并按 `tmdb_concurrency` 并发拉取与按标题去重。
+- **明确配置错误提示**：`validate_config` 对类型、数值区间、时区与静默时段校验补充精确字段名与范围说明。
+
+### 工作台修复与体验升级
+- **修复扫描进度显示缺陷**：修复 `taskProgress` 对字典类型 `library_retries` 插值产生 `[object Object]` 的问题，补齐 `dirty_step` / `dirty_finish` / `poll_done` / `metadata_retry` / `report_rebuild` 中文标签与进度条。
+- **前端增量索引优化**：`pinyinTokens` 增加有界记忆化缓存；`withPresentation` 保持未变更卡片引用；`prepareCatalog` 通过 `WeakMap` 复用未变更项索引，分批补齐海报/评分时不再全量重算拼音。
+- **工作台交互与新功能**：新增“差一步凑齐”快捷筛选预设、当前筛选结果 UTF-8 CSV 缺口清单导出（含防公式注入转义）、`IntersectionObserver` 无限滚动与回到顶部按钮、详情弹窗点击遮罩关闭及动态区分已暂停订阅徽章、多季合并卡片管理多订阅时自动打开详情引导选择、已忽略 Tab 支持拼音与 `-词` 排除搜索、高级诊断完整展示疑点所属库/修复建议/异常条目明细，以及设置表单清空数字字段自动回填默认值。
+
+### 工程化
+- **文档归档与跨平台 CI**：早期过程交接文档归档至 `docs/archive/`，`docs/STATUS.md` 更新至 `0.5.1`；GitHub Actions 矩阵覆盖 `windows-latest`（Python 3.14）与 `ubuntu-latest`（Python 3.12），并增加 `dist/index.html` 一致性检查。
+
 ## 0.5.0 — 2026-11-19
 
 ### 通用兼容与架构清理

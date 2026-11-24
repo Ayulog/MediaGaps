@@ -4,7 +4,7 @@ import { client } from './api'
 import { withPresentation, needsPresentation, readHostPresentation, posterSettings, type PosterSettings, type Presentation } from './presentation'
 import {
   DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
-  uniqueTargets, targetFromMovie, targetKey, chunkTargets, numberOrNull,
+  uniqueTargets, targetFromMovie, targetKey, chunkTargets, numberOrNull, formatCatalogCsv,
 } from './catalog'
 import { readCatalogPreview, writeCatalogPreview } from './catalog-cache'
 import { createRefreshCoordinator } from './refresh-coordinator'
@@ -343,6 +343,30 @@ function clearFilters() {
   })
 }
 
+function applyAlmostComplete() {
+  completionMin.value = 50
+  completionMax.value = 99
+  gapFilter.value = 'confirmed'
+  if (statusFilter.value === 'owned' || statusFilter.value === 'future') {
+    statusFilter.value = 'actionable'
+  }
+}
+
+function exportGapsCsv() {
+  if (!displayItems.value.length) {
+    showToast('当前筛选没有可导出的项目', 'info')
+    return
+  }
+  const csv = formatCatalogCsv(displayItems.value)
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = `mediagaps-gaps-${new Date().toISOString().slice(0, 10)}.csv`
+  a.click()
+  URL.revokeObjectURL(a.href)
+  showToast(`已导出 ${displayItems.value.length} 项缺口清单`, 'success')
+}
+
 watch([searchQuery, libraryFilter, ratingMin, votesMin, unratedOnly, yearMin, yearMax, gapFilter, subscriptionFilter],
   () => { selectedKeys.value = [] })
 
@@ -659,7 +683,13 @@ async function openMpDetail(card: AnyItem) {
 
 async function manageSubscription(card: AnyItem, action: 'edit' | 'search' = 'edit') {
   if (!requireCurrentCatalog()) return
-  const subscriptionId = (card.subscription_ids || [])[0]
+  const ids = card.subscription_ids || []
+  if (card.isTvGroup && ids.length > 1) {
+    await openDetail(card)
+    showToast('本剧包含多个季订阅，请在详情中选择对应季的订阅操作', 'info')
+    return
+  }
+  const subscriptionId = ids[0]
   if (!subscriptionId) { showToast('没有找到对应订阅', 'info'); return }
   if (!subscriptionManagerFn) { showToast('宿主未提供订阅管理能力', 'warning'); return }
   try {
@@ -852,6 +882,33 @@ function updateTheme(snapshot?: any) {
   theme.value = hostDark ? 'dark' : hostLight ? 'light' : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
+const loadMoreEl = ref<HTMLElement | null>(null)
+const showBackTop = ref(false)
+let loadMoreObserver: IntersectionObserver | undefined
+
+function setupLoadMoreObserver() {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = undefined
+  if (disposed || typeof IntersectionObserver === 'undefined' || !loadMoreEl.value) return
+  loadMoreObserver = new IntersectionObserver(entries => {
+    if (disposed) return
+    if (entries.some(e => e.isIntersecting && e.intersectionRatio > 0) && displayItems.value.length > renderLimit.value) {
+      renderLimit.value += 48
+    }
+  })
+  loadMoreObserver.observe(loadMoreEl.value)
+}
+
+watch(loadMoreEl, () => { setupLoadMoreObserver() })
+
+function onWindowScroll() {
+  if (!disposed) showBackTop.value = (window.scrollY || 0) > 600
+}
+
+function scrollToTop() {
+  if (typeof window.scrollTo === 'function') window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
 onMounted(() => {
   void props.api.get('system/global?token=moviepilot', { timeout: 3000, feedback: 'silent' })
     .then((data: any) => { posterConfig.value = posterSettings(data) })
@@ -861,6 +918,8 @@ onMounted(() => {
   themeObserver = new MutationObserver(() => updateTheme())
   let ancestor = pageElement.value?.parentElement
   while (ancestor) { themeObserver.observe(ancestor, { attributes: true, attributeFilter: ['class'] }); ancestor = ancestor.parentElement }
+  if (typeof window.addEventListener === 'function') window.addEventListener('scroll', onWindowScroll, { passive: true })
+  setupLoadMoreObserver()
   void readCatalogPreview(storageScope.preview).then(preview => { if (preview && !catalogFetched.value && !disposed) applyCatalog(preview, false) })
   void refreshCatalog()
   void loadScans().catch(() => { /* Report loading remains independent of task status. */ })
@@ -869,6 +928,8 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true
   clearTimeout(artworkTimer)
+  loadMoreObserver?.disconnect()
+  if (typeof window.removeEventListener === 'function') window.removeEventListener('scroll', onWindowScroll)
   for (const timer of [toastTimer, coverageTimer, scanTimer, previewTimer, prefSaveTimer]) if (timer) clearTimeout(timer)
   themeCleanup?.()
   themeObserver?.disconnect()
@@ -880,7 +941,7 @@ onUnmounted(() => {
     <header class="mg-header">
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.5.0</small></h1>
+        <h1>MediaGaps <small>0.5.2</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
@@ -934,6 +995,8 @@ onUnmounted(() => {
         @clear-selection="clearSelection"
         @clear-filters="clearFilters"
         @recent-years="recentYears"
+        @almost-complete="applyAlmostComplete"
+        @export-gaps="exportGapsCsv"
       />
 
       <div v-if="!catalogFetched && !catalogItems.length" class="mg-empty mg-first-load">
@@ -973,10 +1036,12 @@ onUnmounted(() => {
           @ignore="ignoreCard"
         />
       </div>
-      <div v-if="displayItems.length > renderedItems.length" class="mg-load-more">
+      <div v-if="displayItems.length > renderedItems.length" ref="loadMoreEl" class="mg-load-more">
         <button type="button" @click="renderLimit += 48">加载更多（剩余 {{ displayItems.length - renderedItems.length }}）</button>
       </div>
     </section>
+
+    <button v-if="showBackTop && tab === 'gaps'" type="button" class="mg-back-top" @click="scrollToTop">↑ 顶部</button>
 
     <section v-if="operationResults.length && tab === 'gaps'" class="mg-panel mg-operation-results" aria-live="polite">
       <div class="mg-section-heading">
@@ -1127,6 +1192,10 @@ onUnmounted(() => {
 .mg-batch-note { flex-basis: 100%; color: var(--mg-muted); font-size: 12px; line-height: 1.5; }
 .mg-empty { color: var(--mg-muted); padding: 18px 4px; }
 .mg-load-more { display: flex; justify-content: center; padding: 16px 0 4px; }
+.mg-back-top {
+  position: fixed; right: 20px; bottom: 24px; z-index: 25;
+  box-shadow: 0 8px 24px #183f3226; border-radius: 999px !important; padding: 8px 14px !important;
+}
 .mg-error { color: var(--mg-error); background: var(--mg-error-bg); border: 1px solid var(--mg-border); border-radius: 9px; padding: 9px 12px; }
 .mg-toast { position: fixed; z-index: 50; top: 18px; left: 50%; transform: translateX(-50%); border-radius: 10px; padding: 10px 16px; color: #fff; background: #1e6e5a; box-shadow: 0 10px 30px #0003; font-size: 13px; }
 .mg-toast-warning { background: #8b5d0a; }

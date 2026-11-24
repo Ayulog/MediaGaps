@@ -26,6 +26,51 @@ def supports_implicit_nonvirtual(version):
     return parsed is not None and parsed >= (4, 8)
 
 
+def tmdb_season_numbers(title_data):
+    """Return known TMDB season numbers (int >= 0) from cached title metadata, or None if unavailable."""
+    if not isinstance(title_data, dict) or not isinstance(title_data.get('seasons'), list):
+        return None
+    seasons = set()
+    for season in title_data['seasons']:
+        if isinstance(season, dict):
+            n = season.get('season_number')
+            if type(n) is int and n >= 0:
+                seasons.add(n)
+    return seasons
+
+
+def is_countable_episode(item, emby_omission=False):
+    """Return True for a concrete non-virtual Emby Episode item."""
+    if not isinstance(item, dict) or item.get('Type') != 'Episode':
+        return False
+    if item.get('LocationType') == 'Virtual' or item.get('IsVirtualItem') is True or item.get('IsFolder') is not False:
+        return False
+    implicit_nonvirtual = emby_omission and 'LocationType' not in item and 'IsVirtualItem' not in item
+    return item.get('LocationType') in ('FileSystem', 'Remote', 'Offline') or implicit_nonvirtual
+
+
+def season_mismatch_diagnostics(items, title_data, emby_version=None):
+    """Find non-virtual Emby regular seasons (>= 1) absent from TMDB title metadata."""
+    tmdb_seasons = tmdb_season_numbers(title_data)
+    if tmdb_seasons is None:
+        return []
+    positive_tmdb = sorted(s for s in tmdb_seasons if s >= 1)
+    emby_omission = supports_implicit_nonvirtual(emby_version)
+    diags = []
+    for item in items or ():
+        if not is_countable_episode(item, emby_omission):
+            continue
+        season = item.get('ParentIndexNumber')
+        if type(season) is int and season >= 1 and season not in tmdb_seasons and item.get('Id') is not None:
+            diags.append({
+                'code': 'SEASON_NOT_IN_TMDB',
+                'item_id': str(item['Id']),
+                'tmdb_seasons': positive_tmdb,
+                '_item': item,
+            })
+    return diags
+
+
 @dataclass(frozen=True, order=True)
 class TitleKey:
     media_source: str

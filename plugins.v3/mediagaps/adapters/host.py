@@ -267,52 +267,121 @@ class EmbyReadAdapter:
                            if source.get(key) is not None})
         return result
 
+    @staticmethod
+    def _matches_tmdb(item, media_id):
+        """Return True if sanitized item's ProviderIds carries matching TMDB ID."""
+        pids = item.get('ProviderIds')
+        if not isinstance(pids, dict):
+            return False
+        wanted = str(media_id)
+        for key, value in pids.items():
+            if value is not None and str(key).strip().lower() in ('tmdb', 'themoviedb') and str(value).strip() == wanted:
+                return True
+        return False
+
+    def _paged_items(self, server_id, params, *, library_id=None, page_size=500, max_pages=20, expect_tmdb=None):
+        """Read all pages from Emby Items under a bounded page limit, failing if truncated or unfiltered."""
+        rows = []
+        offset = 0
+        total = 0
+        for _ in range(max_pages):
+            query = dict(params, StartIndex=offset, Limit=page_size, EnableTotalRecordCount='true')
+            data = self._get('Items', query)
+            if not isinstance(data, dict) or not isinstance(data.get('Items'), list):
+                raise DomainError('UPSTREAM_INVALID_PAGE')
+            batch = self._sanitize(data, server_id, library_id)
+            total = int(data.get('TotalRecordCount') or 0)
+            if expect_tmdb is not None and total > len(batch) and any(not self._matches_tmdb(it, expect_tmdb) for it in batch):
+                raise DomainError('TARGET_READ_INCOMPLETE', 'Emby 未按 TMDB 标识过滤目标条目，请执行全库复查')
+            rows.extend(batch)
+            offset += len(batch)
+            if not batch or offset >= total or len(batch) < page_size:
+                break
+        if offset < total:
+            raise DomainError('TARGET_READ_INCOMPLETE', 'Emby 目标条目数量超出单次复核上限，请执行全库复查')
+        return rows
+
+    def _provider_target_items(self, server_id, item_type, media_id):
+        """Query Movie or Series items by TMDB provider ID, respecting excluded_library_ids when configured."""
+        params = {
+            'Recursive': 'true', 'IncludeItemTypes': item_type, 'Fields': 'ProviderIds',
+            'AnyProviderIdEquals': f'Tmdb.{media_id},tmdb.{media_id}',
+            'EnableImages': 'false', 'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false',
+        }
+        excluded = getattr(self, 'excluded_library_ids', None) or ()
+        if not excluded:
+            items = self._paged_items(server_id, params, page_size=500, max_pages=10, expect_tmdb=media_id)
+            return [it for it in items if self._matches_tmdb(it, media_id)]
+        allowed_types = ('movies', 'mixed') if item_type == 'Movie' else ('tvshows', 'mixed')
+        by_id = {}
+        for lib in self.libraries():
+            if lib.get('type') not in allowed_types:
+                continue
+            for item in self._paged_items(
+                server_id,
+                dict(params, ParentId=lib['id']),
+                library_id=lib['id'],
+                page_size=500,
+                max_pages=10,
+                expect_tmdb=media_id,
+            ):
+                iid = str(item.get('Id') or '')
+                if not iid:
+                    continue
+                prev = by_id.get(iid)
+                if prev:
+                    item = dict(
+                        item,
+                        library_ids=sorted(set(prev.get('library_ids') or []) | set(item.get('library_ids') or [])),
+                    )
+                by_id[iid] = item
+        return [it for it in by_id.values() if self._matches_tmdb(it, media_id)]
+
     def target_items(self, server_id, target, series_ids=()):
         """Fresh read for one target; positive evidence only, never absence proof."""
         media_type = target.get('media_type')
-        media_id = str(target.get('media_id') or '')
+        media_id = str(target.get('media_id') or '').strip()
+        if not media_id:
+            raise DomainError('INVALID_TARGET')
         if media_type == 'movie':
-            data = self._get('Items', {
-                'Recursive': 'true', 'IncludeItemTypes': 'Movie', 'Fields': 'ProviderIds',
-                'AnyProviderIdEquals': 'tmdb.' + media_id, 'Limit': 500,
-                'EnableImages': 'false', 'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false',
-            })
-            if not isinstance(data, dict):
-                raise DomainError('UPSTREAM_INVALID_PAGE')
-            if data.get('TotalRecordCount', 0) > len(data.get('Items', [])):
-                raise DomainError('TARGET_READ_INCOMPLETE')
-            return self._sanitize(data, server_id)
+            return self._provider_target_items(server_id, 'Movie', media_id)
         if media_type != 'tv':
             raise DomainError('INVALID_TARGET')
-        resolved_series = list(series_ids or ())
+        known_series = sorted({str(sid).strip() for sid in (series_ids or ()) if str(sid or '').strip()})
+        try:
+            # Always also check for newly added Series copies by TMDB ID, falling back if known series exist.
+            found_series = self._provider_target_items(server_id, 'Series', media_id)
+        except DomainError:
+            if not known_series:
+                raise
+            found_series = []
+        found_ids = {str(row['Id']) for row in found_series if row.get('Id')}
+        resolved_series = sorted(set(known_series) | found_ids)
         if not resolved_series:
-            # Allow discovering a newly added TV series by TMDB ID during incremental/card refresh.
-            data = self._get('Items', {
-                'Recursive': 'true', 'IncludeItemTypes': 'Series', 'Fields': 'ProviderIds',
-                'AnyProviderIdEquals': 'tmdb.' + media_id, 'Limit': 100,
-                'EnableImages': 'false', 'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false',
-            })
-            if not isinstance(data, dict):
-                raise DomainError('UPSTREAM_INVALID_PAGE')
-            found_series = self._sanitize(data, server_id)
-            if not found_series:
-                return []
-            resolved_series = sorted({str(row['Id']) for row in found_series if row.get('Id')})
-            rows = list(found_series)
-            seen = set(resolved_series)
-        else:
-            rows, seen = [], set()
+            return []
+        rows = list(found_series)
+        seen = set(found_ids)
+        ep_base_params = {
+            'Recursive': 'true', 'IncludeItemTypes': 'Episode', 'Fields': 'ProviderIds',
+            'EnableImages': 'false', 'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false',
+        }
         for series_id in resolved_series:
-            data = self._get('Items', {
-                'SeriesId': series_id, 'Recursive': 'true', 'IncludeItemTypes': 'Episode',
-                'Fields': 'ProviderIds', 'Limit': 5000, 'EnableImages': 'false',
-                'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false',
-            })
-            if not isinstance(data, dict):
-                raise DomainError('UPSTREAM_INVALID_PAGE')
-            if data.get('TotalRecordCount', 0) > len(data.get('Items', [])):
-                raise DomainError('TARGET_READ_INCOMPLETE')
-            for item in self._sanitize(data, server_id):
+            try:
+                episodes = self._paged_items(
+                    server_id,
+                    dict(ep_base_params, ParentId=series_id),
+                    page_size=500,
+                    max_pages=20,
+                )
+            except DomainError as exc:
+                if exc.code == 'UPSTREAM_HTTP_404' and series_id not in found_ids:
+                    continue
+                raise
+            for item in episodes:
+                if item.get('SeriesId') is not None and str(item['SeriesId']) != str(series_id):
+                    continue
+                if not item.get('SeriesId'):
+                    item['SeriesId'] = str(series_id)
                 if item['Id'] not in seen:
                     seen.add(item['Id'])
                     rows.append(item)

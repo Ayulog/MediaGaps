@@ -23,7 +23,7 @@ class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
     plugin_desc = 'Emby 跨库库存核对与媒体缺口工作台；STRM 与本地统一识别，支持一键补缺与洗版'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.5.0'
+    plugin_version = '0.5.2'
     plugin_author = 'MediaGaps'
     author_url = 'https://github.com/Ayulog/MediaGaps'
     plugin_config_prefix = 'mediagaps_'
@@ -169,10 +169,13 @@ class MediaGaps(_PluginBase):
 
     def _next_delay(self):
         try:
-            tasks = self.store.list_all('tasks')
+            if hasattr(self.store, 'has_active_task'):
+                busy = self.store.has_active_task(('QUEUED', 'RUNNING'))
+            else:
+                tasks = self.store.list_all('tasks')
+                busy = any(t.get('state') in ('QUEUED', 'RUNNING') for t in tasks)
         except Exception:
             return 30
-        busy = any(t.get('state') in ('QUEUED', 'RUNNING') for t in tasks)
         return 1 if busy else 30
 
     def ensure_scheduled(self):

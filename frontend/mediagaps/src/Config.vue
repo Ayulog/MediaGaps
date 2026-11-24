@@ -36,6 +36,24 @@ const config = ref<any>({
   ...props.initialConfig,
 })
 
+const NUMERIC_DEFAULTS: Record<string, number> = {
+  movie_buffer_days: 1, tv_buffer_days: 1, emby_page_size: 200, emby_rpm: 60,
+  tmdb_rpm: 30, tmdb_concurrency: 2, poll_minutes: 15, poll_overlap_minutes: 5,
+  reconcile_cycle_days: 7, cache_size_mib: 256, keep_generations: 5,
+  idempotency_keep_days: 7, multi_episode_limit: 100, time_slice_seconds: 30,
+  mp_overlay_ttl_seconds: 60,
+}
+
+function onSave() {
+  for (const [key, fallback] of Object.entries(NUMERIC_DEFAULTS)) {
+    const val = config.value[key]
+    if (val === '' || val === null || val === undefined || typeof val !== 'number' || !Number.isFinite(val)) {
+      config.value[key] = fallback
+    }
+  }
+  emit('save', config.value)
+}
+
 function detectTheme() {
   const hostDark = rootEl.value?.closest('.v-theme--dark')
   const hostLight = rootEl.value?.closest('.v-theme--light')
@@ -60,7 +78,7 @@ onUnmounted(() => { observer?.disconnect() })
 
 <template>
   <section ref="rootEl" class="mg-config" :data-theme="theme">
-    <h2>MediaGaps 设置 <small>0.5.0</small></h2>
+    <h2>MediaGaps 设置 <small>0.5.2</small></h2>
     <p class="mg-lead">支持 Emby 4.8+ 媒体库缺口核对；启用后请在媒体缺口页面点击“首次扫描”。多 Emby 服务器及排除媒体库可在插件页面“扫描与设置”中选择。</p>
 
     <div class="mg-config-checks">
@@ -92,9 +110,12 @@ onUnmounted(() => { observer?.disconnect() })
       <label>宿主状态缓存（秒） <input v-model.number="config.mp_overlay_ttl_seconds" type="number" min="0" max="600"></label>
     </div>
 
+    <p v-if="(config.excluded_libraries || []).length" class="mg-note">
+      当前已排除 {{ config.excluded_libraries.length }} 个媒体库（可在插件页面“扫描与设置”中调整）。
+    </p>
     <p class="mg-note">扫描仅只读核对库存；只有主动点击补缺或洗版才会创建订阅。</p>
     <div class="mg-actions">
-      <button type="button" class="mg-primary" @click="emit('save', config)">保存设置</button>
+      <button type="button" class="mg-primary" @click="onSave">保存设置</button>
       <button type="button" @click="emit('close')">关闭</button>
     </div>
   </section>

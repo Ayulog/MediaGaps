@@ -4,8 +4,8 @@ import PosterImage from '../PosterImage'
 import type { PosterSettings } from '../presentation'
 import { singleMovieCard, targetFromMovie, type CatalogItem } from '../catalog'
 import {
-  LABELS, ratingLabel, seasonLabel, missingText,
-  subscriptionStateLabel, subscriptionRangeText,
+  LABELS, ratingLabel, seasonLabel, missingText, diagnosticSummary,
+  subscriptionStateLabel, subscriptionRangeText, isSubscriptionActiveState,
 } from '../formatters'
 
 const props = defineProps<{
@@ -50,6 +50,10 @@ watch(() => props.detail, async (value, prev) => {
   if (value && dialogEl.value && !dialogEl.value.open) dialogEl.value.showModal()
   if (!value && dialogEl.value?.open) dialogEl.value.close()
 })
+
+function onBackdropClick(event: MouseEvent) {
+  if (event.target === dialogEl.value) emit('close')
+}
 
 const subscriptions = computed<CatalogItem[]>(() => props.detail?.card?.subscriptions || [])
 
@@ -102,8 +106,8 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
 </script>
 
 <template>
-  <dialog ref="dialogEl" class="mg-dialog" aria-label="媒体缺口详情" @cancel.prevent="emit('close')">
-    <template v-if="detail">
+  <dialog ref="dialogEl" class="mg-dialog" aria-label="媒体缺口详情" @click="onBackdropClick" @cancel.prevent="emit('close')">
+    <div v-if="detail" class="mg-dialog-body">
       <div class="mg-dialog-head">
         <div>
           <h2>{{ detail.card.title || detail.card.key }}</h2>
@@ -119,7 +123,7 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
         <div class="mg-sub-list">
           <div v-for="sub in subscriptions" :key="sub.id ?? `${sub.media_id}-${sub.season}`" class="mg-sub-row">
             <span class="mg-sub-id">#{{ sub.id }}</span>
-            <span class="mg-badge mg-badge-green">{{ subscriptionStateLabel(sub.state) }}</span>
+            <span class="mg-badge" :class="isSubscriptionActiveState(sub.state) ? 'mg-badge-green' : 'mg-badge-amber'">{{ subscriptionStateLabel(sub.state) }}</span>
             <span class="mg-badge" :class="sub.best_version ? 'mg-badge-amber' : 'mg-badge-neutral'">
               {{ sub.best_version ? '洗版模式' : '普通模式' }}
             </span>
@@ -213,6 +217,9 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
           <article v-for="row in filteredEpisodes" :key="row.key" class="mg-episode" :class="{ 'is-ignored': row.ignored }">
             <span class="mg-episode-no">{{ row.episode != null ? `E${String(row.episode).padStart(2, '0')}` : '季' }}</span>
             <span class="mg-episode-state">{{ LABELS[row.inventory_state] || row.inventory_state }}</span>
+            <span v-if="row.inventory_state === 'unverified' && row.eligibility === 'eligible' && diagnosticSummary(row.diagnostic_codes)" class="mg-muted">
+              ({{ diagnosticSummary(row.diagnostic_codes) }})
+            </span>
             <span class="mg-muted">{{ LABELS[row.eligibility] || row.eligibility }}</span>
             <span v-if="row.date" class="mg-muted">{{ row.date }}</span>
             <span v-if="row.ignored" class="mg-badge mg-badge-neutral">已忽略</span>
@@ -234,7 +241,7 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
           </article>
         </div>
       </template>
-    </template>
+    </div>
   </dialog>
 </template>
 
@@ -255,20 +262,21 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
 .mg-dialog .mg-small { padding: 5px 9px; font-size: 12px; }
 .mg-dialog .mg-muted { color: var(--mg-muted); }
 .mg-dialog .mg-spacer { flex: 1; }
+.mg-dialog-body { padding-bottom: 4px; }
 .mg-dialog-head {
   display: flex; justify-content: space-between; gap: 10px; align-items: center;
   padding: 16px 18px; border-bottom: 1px solid var(--mg-border);
   position: sticky; top: 0; background: var(--mg-surface); z-index: 2;
 }
 .mg-dialog-head h2 { margin: 0; font-size: 20px; color: var(--mg-text); }
-.mg-dialog > p,
-.mg-dialog > .mg-dialog-actions,
-.mg-dialog > .mg-season-list,
-.mg-dialog > .mg-detail-movies,
-.mg-dialog > .mg-episode-list,
-.mg-dialog > .mg-episode-filters,
-.mg-dialog > .mg-sub-box { margin-left: 18px; margin-right: 18px; }
-.mg-dialog > p { margin-top: 12px; }
+.mg-dialog-body > p,
+.mg-dialog-body > .mg-dialog-actions,
+.mg-dialog-body > .mg-season-list,
+.mg-dialog-body > .mg-detail-movies,
+.mg-dialog-body > .mg-episode-list,
+.mg-dialog-body > .mg-episode-filters,
+.mg-dialog-body > .mg-sub-box { margin-left: 18px; margin-right: 18px; }
+.mg-dialog-body > p { margin-top: 12px; }
 .mg-scope-note { color: var(--mg-muted); font-size: 12px; line-height: 1.5; }
 .mg-dialog-actions, .mg-card-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .mg-dialog-actions { margin-top: 12px; margin-bottom: 12px; }

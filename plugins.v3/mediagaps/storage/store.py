@@ -1,7 +1,8 @@
 import copy
 from contextlib import contextmanager
 from threading import RLock
-from sqlalchemy import MetaData, Table, Column, String, Integer, Text, select, insert, update, delete, func
+from sqlalchemy import MetaData, Table, Column, String, Integer, Text, select, insert, update, delete, func, event, literal
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import json
 from ..domain.models import DomainError
 
@@ -12,12 +13,14 @@ class Store:
     Large inventory is one record per Item, never a single mutable JSON document.
     The guard UPDATE serializes mutations across threads/processes on SQLite and PostgreSQL.
     """
-    CACHED_NS = frozenset(('tasks', 'plans', 'actions', 'rules'))
+    CACHED_NS = frozenset(('tasks', 'rules'))
 
     def __init__(self, engine):
         self.engine = engine
         self.lock = RLock()
         self._ns_cache = {}
+        if engine.dialect.name == 'sqlite':
+            self._configure_sqlite(engine)
         md = MetaData()
         self.records = Table('mediagaps_record', md,
             Column('namespace', String(160), primary_key=True), Column('key', String(500), primary_key=True),
@@ -40,6 +43,54 @@ class Store:
                 conn.execute(update(self.guard).where(self.guard.c.id == 1).values(version=2))
             elif row.version != 2:
                 raise DomainError('SCHEMA_UNSUPPORTED', '未知数据版本；保留原数据并停止运行')
+
+    @staticmethod
+    def _configure_sqlite(engine):
+        pragmas = (
+            'PRAGMA journal_mode=WAL',
+            'PRAGMA synchronous=NORMAL',
+            'PRAGMA busy_timeout=5000',
+            'PRAGMA temp_store=MEMORY',
+        )
+        if not getattr(engine, '_mediagaps_pragma_set', False):
+            def _on_connect(dbapi_conn, _conn_record):
+                cursor = dbapi_conn.cursor()
+                try:
+                    for pragma in pragmas:
+                        try:
+                            cursor.execute(pragma)
+                        except Exception:
+                            pass
+                finally:
+                    cursor.close()
+            event.listen(engine, 'connect', _on_connect)
+            try:
+                setattr(engine, '_mediagaps_pragma_set', True)
+            except Exception:
+                pass
+        try:
+            with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
+                for pragma in pragmas:
+                    try:
+                        conn.exec_driver_sql(pragma)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def has_active_task(self, states=('QUEUED', 'RUNNING')):
+        """Check whether any task matches the target states without deep-copying records."""
+        with self.lock:
+            bucket = self._ns_cache.get('tasks')
+            if bucket is None:
+                t = self.records
+                with self.engine.connect() as conn:
+                    rows = conn.execute(
+                        select(t.c.key, t.c.data).where(t.c.namespace == 'tasks').order_by(t.c.key)
+                    ).all()
+                bucket = {row[0]: json.loads(row[1]) for row in rows}
+                self._ns_cache['tasks'] = bucket
+            return any(task.get('state') in states for task in bucket.values())
 
     @contextmanager
     def transaction(self):
@@ -175,12 +226,78 @@ class Transaction:
         t = self.store.records
         key = str(key)
         data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-        changed = self.conn.execute(update(t).where(t.c.namespace == ns, t.c.key == key).values(data=data, revision=t.c.revision+1))
-        if not changed.rowcount:
-            self.conn.execute(insert(t).values(namespace=ns, key=key, revision=1, data=data))
+        dialect = self.conn.dialect.name
+        if dialect == 'sqlite':
+            stmt = sqlite_insert(t).values(namespace=ns, key=key, revision=1, data=data)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[t.c.namespace, t.c.key],
+                set_={'data': stmt.excluded.data, 'revision': t.c.revision + 1},
+            )
+            self.conn.execute(stmt)
+        elif dialect == 'postgresql':
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+            stmt = pg_insert(t).values(namespace=ns, key=key, revision=1, data=data)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[t.c.namespace, t.c.key],
+                set_={'data': stmt.excluded.data, 'revision': t.c.revision + 1},
+            )
+            self.conn.execute(stmt)
+        else:
+            changed = self.conn.execute(update(t).where(t.c.namespace == ns, t.c.key == key).values(data=data, revision=t.c.revision+1))
+            if not changed.rowcount:
+                self.conn.execute(insert(t).values(namespace=ns, key=key, revision=1, data=data))
         bucket = self.store._ns_cache.get(ns)
         if bucket is not None:
             bucket[key] = copy.deepcopy(value)
+
+    def put_many(self, ns, mapping):
+        """Batch upsert records in chunks of 500 to minimize roundtrips."""
+        if not mapping:
+            return
+        t = self.store.records
+        dialect = self.conn.dialect.name
+        items = [(str(k), v) for k, v in mapping.items()]
+        if dialect in ('sqlite', 'postgresql'):
+            if dialect == 'sqlite':
+                dialect_insert = sqlite_insert
+            else:
+                from sqlalchemy.dialects.postgresql import insert as dialect_insert
+            for idx in range(0, len(items), 500):
+                chunk = items[idx:idx + 500]
+                rows = [
+                    {
+                        'namespace': ns,
+                        'key': k,
+                        'revision': 1,
+                        'data': json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+                    }
+                    for k, v in chunk
+                ]
+                stmt = dialect_insert(t).values(rows)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[t.c.namespace, t.c.key],
+                    set_={'data': stmt.excluded.data, 'revision': t.c.revision + 1},
+                )
+                self.conn.execute(stmt)
+            bucket = self.store._ns_cache.get(ns)
+            if bucket is not None:
+                for k, v in items:
+                    bucket[k] = copy.deepcopy(v)
+        else:
+            for k, v in items:
+                self.put(ns, k, v)
+
+    def copy_namespace(self, src_ns, dst_ns):
+        """Copy all records from src_ns to dst_ns inside SQL without JSON round-trips."""
+        self.store._ns_cache.pop(dst_ns, None)
+        t = self.store.records
+        self.conn.execute(delete(t).where(t.c.namespace == dst_ns))
+        stmt = t.insert().from_select(
+            ['namespace', 'key', 'revision', 'data'],
+            select(literal(dst_ns), t.c.key, literal(1), t.c.data).where(t.c.namespace == src_ns),
+        )
+        res = self.conn.execute(stmt)
+        return int(res.rowcount or 0)
 
     def remove(self, ns, key):
         t = self.store.records

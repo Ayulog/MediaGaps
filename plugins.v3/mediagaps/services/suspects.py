@@ -6,13 +6,15 @@ Emby, without MediaGaps writing to Emby or guessing identities from names.
 No media path, stream URL or credential is read or returned here.
 """
 from collections import Counter, OrderedDict
+from ..domain.models import season_mismatch_diagnostics
 
 IDENTITY_CODES = {'IDENTITY_UNVERIFIED', 'SERIES_IDENTITY_UNVERIFIED'}
-NUMBERING_CODES = {'NUMBERING_SUSPECT'}
+NUMBERING_CODES = {'NUMBERING_SUSPECT', 'SEASON_NOT_IN_TMDB'}
 CODE_LABELS = {
     'IDENTITY_UNVERIFIED': '身份不明',
     'SERIES_IDENTITY_UNVERIFIED': '整剧身份无法关联',
     'NUMBERING_SUSPECT': '季集编号异常',
+    'SEASON_NOT_IN_TMDB': 'TMDB 无此季号',
 }
 
 
@@ -75,7 +77,11 @@ def _identity_suggestion(series):
     return '在 Emby 中补全唯一正确的 TMDB ID 或重新识别该条目；插件只读展示，不写回。修正后重新执行全库目标复查。'
 
 
-def _numbering_reason(members):
+def _numbering_reason(members, tmdb_seasons=None):
+    if any(m.get('diagnostic_code') == 'SEASON_NOT_IN_TMDB' for m in members):
+        hint = (f"（TMDB 仅有第 {'、'.join(str(s) for s in tmdb_seasons)} 季）"
+                if tmdb_seasons else '（TMDB 无对应正片季）')
+        return f'Emby 中存在该季条目，但 TMDB 上不存在对应季号{hint}；常见于 Netflix/TVDB 分部季号与 TMDB 不一致，已阻断该剧缺集推断以避免误报。'
     episodes = [m for m in members if m.get('type') == 'Episode']
     if any(m.get('episode') == 0 for m in episodes):
         return '存在 SxxE00 条目（常见于特典、花絮或错误编号）；当前规则会阻断该季的否定推断。'
@@ -87,6 +93,8 @@ def _numbering_reason(members):
 
 
 def _numbering_suggestion(members):
+    if any(m.get('diagnostic_code') == 'SEASON_NOT_IN_TMDB' for m in members):
+        return '请在 Emby 中按 TMDB 的季集划分整理或重新识别季号（也可配合影视库整理工具处理），修正后重新执行全库目标复查。'
     episodes = [m for m in members if m.get('type') == 'Episode']
     if any(m.get('episode') == 0 for m in episodes):
         return '确认这些 SxxE00 是否为特典/花絮；如是，请在 Emby 中改到 Season 0 或标记为特典。修正后重新执行全库目标复查。'
@@ -99,9 +107,27 @@ def build_suspects(store):
         return None
     generation = active['generation']
     inventory_generation = active.get('inventory_generation', generation)
-    diagnostics = (store.get('diagnostics', generation, {'items': []}) or {}).get('items', [])
+    diagnostics = list((store.get('diagnostics', generation, {'items': []}) or {}).get('items', []))
     libraries = {str(x.get('id')): x.get('name', '') for x in active.get('libraries', [])}
     cache = {}
+    if hasattr(store, 'records_with_prefixes'):
+        existing_mismatch_ids = {
+            str(d.get('item_id')) for d in diagnostics
+            if isinstance(d, dict) and d.get('code') == 'SEASON_NOT_IN_TMDB'
+        }
+        server_version = (active.get('server') or {}).get('version')
+        for tkey, doc in store.records_with_prefixes('title_items:' + inventory_generation, ('themoviedb:tv:',)):
+            items = (doc or {}).get('items') or ()
+            if not items:
+                continue
+            cache_rec = store.get('cache:metadata', 'title:' + tkey)
+            title_data = (cache_rec or {}).get('value') if isinstance(cache_rec, dict) else None
+            for diag in season_mismatch_diagnostics(items, title_data, server_version):
+                iid = diag['item_id']
+                cache.setdefault(iid, diag['_item'])
+                if iid not in existing_mismatch_ids:
+                    existing_mismatch_ids.add(iid)
+                    diagnostics.append({k: v for k, v in diag.items() if k != '_item'})
 
     def get_item(item_id):
         if item_id not in cache:
@@ -144,9 +170,11 @@ def build_suspects(store):
             'id': group_key, 'kind': group_kind, 'root_item_id': root, 'codes': [],
             'members': [], 'series': None, 'title': '', 'year': None,
             'media_type': 'tv' if root_kind == 'series' else 'movie',
-            'tmdb': None, 'tmdb_values': [], 'library_ids': [], 'libraries': [],
+            'tmdb': None, 'tmdb_values': [], 'tmdb_seasons': None, 'library_ids': [], 'libraries': [],
             'affected_episodes': 0, 'affected_seasons': [],
         })
+        if diag.get('tmdb_seasons') is not None and group.get('tmdb_seasons') is None:
+            group['tmdb_seasons'] = list(diag['tmdb_seasons'])
         if code not in group['codes']:
             group['codes'].append(code)
         member = _item_view(item_id, code, item, libraries)
@@ -188,7 +216,7 @@ def build_suspects(store):
                 group['suggestion'] = _identity_suggestion(group['series'])
             group['label'] = '身份疑点'
         elif group['kind'] == 'numbering':
-            group['reason'] = _numbering_reason(group['members'])
+            group['reason'] = _numbering_reason(group['members'], group.get('tmdb_seasons'))
             group['suggestion'] = _numbering_suggestion(group['members'])
             group['label'] = '编号疑点'
         else:

@@ -46,28 +46,31 @@ def _valid_quiet_hours(value):
 
 
 def validate_config(value):
-    if not isinstance(value, dict) or set(value) - set(DEFAULTS) - LEGACY_IGNORED_KEYS:
-        raise DomainError('INVALID_SETTINGS')
+    if not isinstance(value, dict):
+        raise DomainError('INVALID_SETTINGS', '设置格式无效，必须为对象')
+    unknown = sorted(set(value) - set(DEFAULTS) - LEGACY_IGNORED_KEYS)
+    if unknown:
+        raise DomainError('INVALID_SETTINGS', f'包含未知配置项：{", ".join(unknown[:5])}')
     cleaned = {k: v for k, v in value.items() if k in DEFAULTS}
     result = dict(DEFAULTS, **cleaned)
     for key in BOOL_KEYS:
         if type(result[key]) is not bool:
-            raise DomainError('INVALID_SETTINGS')
+            raise DomainError('INVALID_SETTINGS', f'配置项 {key} 必须为布尔开关')
     for key, (lo, hi) in LIMITS.items():
         if type(result[key]) is not int or not lo <= result[key] <= hi:
-            raise DomainError('INVALID_SETTINGS')
+            raise DomainError('INVALID_SETTINGS', f'配置项 {key} 须为 {lo}–{hi} 之间的整数')
     if not isinstance(result['emby_server'], str) or len(result['emby_server'].strip()) > 120:
-        raise DomainError('INVALID_SETTINGS')
+        raise DomainError('INVALID_SETTINGS', '目标 Emby 服务器名称须为不超过 120 字的字符串')
     result['emby_server'] = result['emby_server'].strip()
     excluded = result['excluded_libraries']
     if not isinstance(excluded, list) or len(excluded) > 200 or any(
             not isinstance(x, str) or not x.strip() or len(x.strip()) > 120 for x in excluded):
-        raise DomainError('INVALID_SETTINGS')
+        raise DomainError('INVALID_SETTINGS', '排除媒体库列表格式无效或数量超过 200 项')
     result['excluded_libraries'] = sorted({x.strip() for x in excluded})
     try:
         ZoneInfo(result['timezone'])
     except (ZoneInfoNotFoundError, TypeError):
-        raise DomainError('INVALID_SETTINGS')
+        raise DomainError('INVALID_SETTINGS', f'无效的时区：{result.get("timezone")}')
     if not _valid_quiet_hours(result['quiet_hours']):
-        raise DomainError('INVALID_SETTINGS')
+        raise DomainError('INVALID_SETTINGS', '静默时段格式应为 HH:MM-HH:MM（或留空）')
     return result
