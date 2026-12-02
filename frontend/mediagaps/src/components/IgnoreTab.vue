@@ -2,8 +2,7 @@
 import { ref, computed, watch } from 'vue'
 import PosterImage from '../PosterImage'
 import type { PosterSettings } from '../presentation'
-import { parseSearchQuery, matchesSearchTokens } from '../catalog'
-import { pinyinTokens } from '../pinyin'
+import { parseSearchQuery, matchesSearchTokens, searchDoc } from '../catalog'
 import { IGNORE_KIND_LABELS } from '../formatters'
 
 const props = defineProps<{
@@ -35,19 +34,10 @@ const filteredRules = computed(() => {
     .filter(rule => ignoreKind.value === 'all' || rule.kind === ignoreKind.value)
     .filter(rule => {
       if (!hasSearch) return true
-      const rawFields = [rule.display_title, rule.target, rule.reason, rule.kind_label, rule.kind]
-      const textParts: string[] = []
-      for (const field of rawFields) {
-        if (field == null || field === '') continue
-        const s = String(field)
-        textParts.push(s)
-        const py = pinyinTokens(s)
-        if (py) textParts.push(py)
-      }
-      const doc = {
-        text: textParts.join(' ').toLocaleLowerCase(),
-        exact: [rule.target, rule.year].filter(v => v != null && v !== '').map(v => String(v).toLocaleLowerCase()),
-      }
+      const doc = searchDoc(
+        [rule.display_title, rule.target, rule.reason, rule.kind_label, rule.kind],
+        [rule.target, rule.year],
+      )
       return matchesSearchTokens(doc, parsed)
     })
 })

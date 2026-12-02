@@ -1,19 +1,20 @@
 # 开发状态与交接
 
-当前插件版本 **0.5.2**（MoviePilot V3 插件市场发布版，`release=false`，支持 MoviePilot `>=3.2.5` 与 Emby `4.8+`）。完整变更历史见 [CHANGELOG](../CHANGELOG.md) 与 [README](../README.md)。
+当前插件版本 **0.5.3**（MoviePilot V3 插件市场发布版，`release=false`，支持 MoviePilot `>=3.2.5` 与 Emby `4.8+`）。完整变更历史见 [CHANGELOG](../CHANGELOG.md) 与 [README](../README.md)。
 
 0.3.2 / 0.4.0 / 0.4.1 阶段的过程交接与基线记录已归档至 `docs/archive/`（[0.4.1 进度](archive/PROGRESS-0.4.1.md)、[0.4.1 交接](archive/HANDOVER-0.4.1.md)、[0.4.1 性能记录](archive/PERFORMANCE-0.4.1.md)）。
 
-## 0.5.2 核心实现与验证状态
+## 0.5.3 核心实现与验证状态
 
-- **单卡完整率与季号疑点识别**：解除单卡完整率受全局 `metadata_complete` 连坐并支持未开播新季聚合；将 Emby 有而 TMDB 无的正片季号（排除 `Season 0`）识别为 `SEASON_NOT_IN_TMDB`（「TMDB 无此季号」）编号疑点，避免阻塞全局元数据完整状态；工作台分集详情与疑点明细补齐中文原因说明，版本号递增至 `0.5.2` 以刷新宿主不可变联邦入口缓存。
-- **单目标复核入库与中文错误兜底**：修复 `EmbyReadAdapter.target_items`（改用 `ParentId` 分页读取分集、兼容 `Tmdb.<id>,tmdb.<id>` 并按排除库分库查询），解决复核入库与 `dirty_refresh` 误报 `TARGET_READ_INCOMPLETE` 的问题；`api.py` 为常见 `DomainError` 补充中文提示兜底。
+- **存储事务与缓存一致性修复**：`Store.transaction()` 改为事务提交成功后原子合并 `_ns_cache` 暂存变更（回滚或底层提交异常一律清空缓存），避免并发请求读到未提交脏数据；`bump_ignore_revision()` 调整为事务提交后再失效目录缓存；目录快照缓存键升级至 `catalog-v7`。
+- **领域层故障隔离与纯函数修复**：统一 `models.py`、`suspects.py` 与 `scanning.py` 的 `tmdb`/`themoviedb` 键名解析与空串校验；消除 `report_units()` 原地修改 `Inventory` 副作用；支持未识别条目年份可证无关排除与 `strict_identity_scope` 故障域隔离开关，并在发布与 `dirty_refresh` 间保持未识别范围元数据。
+- **增量轮询、多外部身份与剧集组全链路支持**：修复排除库模式下漏扫未设类型混合库（`None`/`''`）；Emby 分页追加 `,Id` 稳定次级排序并以 UTC 时间戳推进水位；两阶段增量轮询支持同批预索引与 `items_by_ids` 单点回源新剧 `Series`；支持 `IMDb`+`TVDB` 联合身份转换与电影 `retry_metadata` 恢复；原生对接 MoviePilot V3 `TmdbChain`（`tmdb_info` + `tmdb_group_seasons` + `tmdb_episodes`）实现 `use_episode_groups` 番剧剧集组自动对齐，并在两遍复查、疑点诊断、订阅覆盖与一键补缺全链路保持 `episode_group` 一致。
+- **前端拼音检索与配置同步**：`pinyin.ts` 支持多音字有界笛卡尔积展开、音节边界锚定（防止搜 `gan` 误命中《长安》）、中英混合首字母与扩展汉字；`catalog.ts` 过滤孤立 `'-'` 并隔离 4 位年份与 `media_id` 子串匹配；`Config.vue` 与 `SettingsTab.vue` 同步 `0.5.3` 新增开关，重新生成预构建前端分块。
+- **单卡完整率与季号疑点识别（0.5.2）**：解除单卡完整率受全局 `metadata_complete` 连坐并支持未开播新季聚合；将 Emby 有而 TMDB（及已对齐剧集组）无的正片季号识别为 `SEASON_NOT_IN_TMDB` 编号疑点；修复 `EmbyReadAdapter.target_items` 分页与中文错误提示兜底。
 - **存储与并发引擎（0.5.1）**：SQLite 启用 WAL / `synchronous=NORMAL` / `busy_timeout=5000` / 内存临时表；单条与批量（500 条分片）`ON CONFLICT DO UPDATE`；SQL 内部 `copy_namespace` 零反序列化复制；精简缓存命名空间并新增零深拷贝 `has_active_task()`。
-- **规则预编译与局部增量修复（0.5.1）**：`CompiledRules` 与 `expected_tv_seasons` 将忽略规则和越界集检测降至 $O(1)$；`evidence` 与 `versions` 接口单点定位分组；`_step_dirty` 改为前缀/精确查找并在独立电影归入合集后清理同代孤儿 `movie:{id}` 分组；任务结束后自动剥离 `poll_seen` / `dirty_old_groups` / `dirty_new_groups` 等大体积中间字典；`presentation_batch` 在锁外按 `tmdb_concurrency` 并发拉取并按标题去重。
-- **工作台修复与新功能（0.5.1）**：修复 `taskProgress` 对 `library_retries` 字典输出 `[object Object]` 及 `dirty_step` 阶段文案缺失；新增拼音分词缓存、`withPresentation` 引用保持及 `prepareCatalog` `WeakMap` 复用；新增“差一步凑齐”筛选预设、UTF-8 CSV 缺口清单导出、无限滚动与回到顶部、弹窗遮罩关闭及暂停订阅徽章区分、多季订阅详情引导、已忽略拼音搜索、疑点修复建议/明细与中文码展示、分集待核实中文原因，以及设置表单数值清空自动回填默认值。
-- **兼容性说明**：保持 SQLite schema 2 不变，升级无需重建数据库或重扫基线；0.5.2 已在本机只读数据库副本核验完整率解耦与非 TMDB 季号识别，并完成全套离线测试与打包校验。
+- **兼容性说明**：保持 SQLite schema 2 不变，升级无需重建数据库或重扫基线；0.5.3 已完成全套离线后端测试、前端逻辑与模拟 DOM 测试、Vite 联邦生产构建、CSS 作用域校验与离线打包校验。
 
-以下内容为 0.4.0 及更早版本的开发和现场历史记录；其中旧计划确认界面、历史测试数量与既往本机同步状态，不代表 0.5.2 的当前界面或部署结果。
+以下内容为 0.4.0 及更早版本的开发和现场历史记录；其中旧计划确认界面、历史测试数量与既往本机同步状态，不代表 0.5.3 的当前界面或部署结果。
 
 ## 历史状态（截至 0.4.0）
 

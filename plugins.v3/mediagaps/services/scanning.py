@@ -9,10 +9,11 @@ except Exception:  # unit-test/offline imports
     import logging
     logger = logging.getLogger('mediagaps')
 from ..domain.models import (TitleKey, Unit, build_inventory, DomainError, title_from_provider,
+    extract_tmdb_ids, is_countable_episode,
     supports_implicit_nonvirtual, tmdb_season_numbers, season_mismatch_diagnostics)
 from ..domain.gaps import report_units, summary
 from .ledger import utcnow
-from .polling import validate_page, enqueue_dirty
+from .polling import validate_page, enqueue_dirty, advance_watermark
 from .cache import MetadataCache
 from .recheck import TargetRecheck, topology, semantic
 
@@ -30,6 +31,9 @@ class ScanService:
 
     def _multi_ep_limit(self):
         return int(self.config.get('multi_episode_limit', 100))
+
+    def _strict_identity(self):
+        return bool(self.config.get('strict_identity_scope', True))
 
     def start(self, kind='baseline', since=None):
         if kind in ('target_refresh', 'reconcile'):
@@ -73,6 +77,9 @@ class ScanService:
                 'inventory_generation': active.get('inventory_generation', active['generation']),
                 'server': dict(active.get('server') or {}),
                 'libraries': list(active.get('libraries') or []),
+                'uncertain_types': list(active.get('uncertain_types') or []),
+                'hard_uncertain_types': list(active.get('hard_uncertain_types') or []),
+                'unidentified_years': {k: list(v) for k, v in (active.get('unidentified_years') or {}).items()},
                 'dirty_snapshot': snapshot, 'dirty_queue': sorted(snapshot.keys()),
                 'dirty_done': 0, 'dirty_count': len(snapshot), 'dirty_old_groups': {},
                 'dirty_new_groups': {}, 'needs_full_recheck': False,
@@ -140,10 +147,15 @@ class ScanService:
             for error in old['errors']:
                 work = error.get('work')
                 if not work:
-                    key = 'themoviedb:tv:' + str(error.get('target', ''))
-                    if not tx.get('title_items:' + inventory_generation, key):
+                    raw_target = str(error.get('target', '')).strip()
+                    if raw_target.startswith('themoviedb:'):
+                        candidates_keys = [raw_target]
+                    else:
+                        candidates_keys = ['themoviedb:tv:' + raw_target, 'themoviedb:movie:' + raw_target]
+                    matched_keys = [k for k in candidates_keys if tx.get('title_items:' + inventory_generation, k)]
+                    if len(matched_keys) != 1:
                         raise DomainError('FRESH_SCAN_REQUIRED')
-                    work = {'kind': 'title', 'key': key}
+                    work = {'kind': 'title', 'key': matched_keys[0]}
                 if work.get('kind') == 'identity':
                     if work not in identity_queue:
                         identity_queue.append(work)
@@ -271,6 +283,71 @@ class ScanService:
             merged.append(row)
         return merged
 
+    def _observed_tv_units(self, items, emby_version=None):
+        emby_omission = supports_implicit_nonvirtual(emby_version)
+        limit = self._multi_ep_limit()
+        observed = set()
+        for it in items or ():
+            if not is_countable_episode(it, emby_omission):
+                continue
+            s, start = it.get('ParentIndexNumber'), it.get('IndexNumber')
+            end = it.get('IndexNumberEnd')
+            end = start if end is None else end
+            if any(type(n) is not int for n in (s, start, end)) or s < 1 or start < 1 or end < start or end - start + 1 > limit:
+                continue
+            for ep_no in range(start, end + 1):
+                observed.add((s, ep_no))
+        return observed
+
+    def _match_episode_group(self, media_id, title_data, items, emby_version=None, adapter=None):
+        """Return a uniquely matching TMDB episode group when default Aired seasons conflict with local numbering."""
+        if not self.config.get('use_episode_groups', True):
+            return None
+        observed = self._observed_tv_units(items, emby_version)
+        if not observed:
+            return None
+        tmdb_seasons = tmdb_season_numbers(title_data)
+        # Check if default TMDB numbering already covers observed seasons & episode counts cleanly
+        default_conflict = False
+        if tmdb_seasons is not None:
+            season_counts = {
+                s['season_number']: s.get('episode_count')
+                for s in (title_data or {}).get('seasons', [])
+                if isinstance(s, dict) and type(s.get('season_number')) is int
+            }
+            for s_num, ep_num in observed:
+                if s_num not in tmdb_seasons:
+                    default_conflict = True
+                    break
+                ep_cnt = season_counts.get(s_num)
+                if type(ep_cnt) is int and ep_cnt > 0 and ep_num > ep_cnt:
+                    default_conflict = True
+                    break
+        if not default_conflict:
+            return None
+        cache_key = f'episode_groups:{media_id}'
+        groups = self.cache.get(cache_key)
+        if groups is None and adapter is not None and hasattr(adapter, 'episode_groups'):
+            try:
+                groups = adapter.episode_groups(media_id)
+                self.cache.put(cache_key, groups, 7 * 86400)
+            except Exception:
+                groups = []
+        if not groups:
+            return None
+        matches = []
+        for grp in groups:
+            seasons_map = {int(k): v for k, v in (grp.get('seasons') or {}).items()}
+            valid_pairs = {
+                (s_no, ep['episode_number'])
+                for s_no, eps in seasons_map.items()
+                for ep in eps
+                if isinstance(ep, dict) and type(ep.get('episode_number')) is int
+            }
+            if observed.issubset(valid_pairs):
+                matches.append({'id': grp.get('id'), 'name': grp.get('name', ''), 'seasons': seasons_map})
+        return matches[0] if len(matches) == 1 else None
+
     def _season_mismatch_diagnostics(self, inv_gen, emby_version=None):
         if not inv_gen:
             return []
@@ -286,7 +363,10 @@ class ScanService:
                 continue
             title_rec = self.cache.get_record('title:' + tkey)
             title_data = (title_rec or {}).get('value') if isinstance(title_rec, dict) else None
-            for diag in season_mismatch_diagnostics(items, title_data, emby_version):
+            media_id = tkey.split(':')[-1]
+            matched_eg = self._match_episode_group(media_id, title_data, items, emby_version)
+            extra_seasons = set(matched_eg['seasons'].keys()) if matched_eg else None
+            for diag in season_mismatch_diagnostics(items, title_data, emby_version, extra_allowed_seasons=extra_seasons):
                 diags.append({k: v for k, v in diag.items() if k != '_item'})
         return diags
 
@@ -303,6 +383,10 @@ class ScanService:
                 'season': group.get('season'), 'historical': historical,
                 'original_title': group.get('original_title'),
                 'metadata_stale': group.get('metadata_stale')}
+        if group.get('episode_group'):
+            work['episode_group'] = group['episode_group']
+            if group['key'].startswith('tv:'):
+                work['id'] = group['key'].split(':')[1]
         self._group(task, group['key'], group['title'], group.get('poster'), expected, work)
 
     def _rebuild_series_groups_for_mismatch(self, task, media_id):
@@ -325,11 +409,14 @@ class ScanService:
         source_task = next((t for t in self.store.list_all('tasks')
                             if t.get('generation') == task.get('source_generation')), None)
         prev_inv_gen = (source_task or {}).get('inventory_generation') or task.get('source_generation')
-        old_units, old_seasons, old_titles, season_info = {}, {}, set(), {}
+        old_units, old_seasons, old_titles, season_info, old_eg_titles = {}, {}, set(), {}, set()
         for group in old_groups:
+            has_eg = bool(group.get('episode_group'))
             for row in group.get('rows', []):
                 key = f"{row['media_source']}:{row['media_type']}:{row['media_id']}"
                 old_titles.add(key)
+                if has_eg and row.get('media_type') == 'tv':
+                    old_eg_titles.add(key)
                 old_units.setdefault(key, set()).add((row.get('season'), row.get('episode')))
                 old_seasons.setdefault(key, set()).add(row.get('season'))
                 if row.get('media_type') == 'tv' and row.get('season') is not None:
@@ -360,6 +447,7 @@ class ScanService:
             elif work.get('force_refresh'):
                 queued[key]['force_refresh'] = True
 
+        use_eg = bool(self.config.get('use_episode_groups', True))
         for key in sorted(set(inventory.titles) | tracked):
             historical = key not in inventory.titles
             units = inventory_units.get(key, set())
@@ -370,6 +458,19 @@ class ScanService:
             source, media_type, media_id = key.split(':')
             title = (records.get('title:' + key) or {}).get('value') or {}
             tmdb_seasons = tmdb_season_numbers(title) if media_type == 'tv' else None
+            default_conflict = False
+            if media_type == 'tv' and tmdb_seasons is not None:
+                season_counts = {
+                    s['season_number']: s.get('episode_count')
+                    for s in (title.get('seasons') or [])
+                    if isinstance(s, dict) and type(s.get('season_number')) is int
+                }
+                for s_num, ep_num in units:
+                    if type(s_num) is not int or s_num < 1 or type(ep_num) is not int:
+                        continue
+                    if s_num not in tmdb_seasons or (type(season_counts.get(s_num)) is int and season_counts[s_num] > 0 and ep_num > season_counts[s_num]):
+                        default_conflict = True
+                        break
             if media_type == 'tv' and tmdb_seasons is not None:
                 valid_new_seasons = (seasons & tmdb_seasons) - old_set
                 unmatched_regular = {s for s in seasons if type(s) is int and s >= 1 and s not in tmdb_seasons}
@@ -386,9 +487,29 @@ class ScanService:
             else:
                 need_title = key not in old_titles or key in dirty or bool(new_seasons) or not fresh('title:' + key)
                 force_title = bool(new_seasons and key in old_titles)
+            if media_type == 'tv' and key in old_eg_titles:
+                if not use_eg:
+                    need_title = True
+                    for old_s in old_set:
+                        if type(old_s) is int and old_s >= 1 and (tmdb_seasons is None or old_s not in tmdb_seasons):
+                            task.setdefault('superseded_groups', []).append(f'tv:{media_id}:{old_s}')
+                elif need_title or bool(unexpected_units) or not fresh(f'episode_groups:{media_id}'):
+                    need_title = True
+            elif media_type == 'tv' and use_eg and default_conflict and (bool(unexpected_units) or not fresh(f'episode_groups:{media_id}')):
+                need_title = True
             if need_title:
                 add({'kind': 'title', 'key': key, 'historical': historical, 'force_refresh': force_title})
             if media_type != 'tv':
+                continue
+            if use_eg and key in old_eg_titles:
+                if self.config['include_specials'] and (0 in old_set or (tmdb_seasons is not None and 0 in tmdb_seasons)):
+                    info0 = season_info.get((key, 0)) or {
+                        'title': title.get('name') or inventory.titles.get(key, {}).get('title', ''),
+                        'original_title': title.get('original_name') or title.get('original_title'),
+                        'poster': title.get('poster_path'), 'historical': historical}
+                    unexpected0 = any(s == 0 for s, _ in unexpected_units)
+                    if not (fresh(f'season:{media_id}:0') and not unexpected0):
+                        add({'kind': 'season', 'id': media_id, 'season': 0, **info0, 'force_refresh': unexpected0})
                 continue
             known_seasons = set(old_set)
             if tmdb_seasons is not None:
@@ -471,7 +592,8 @@ class ScanService:
             local_steps += 1
         task['updated_at'] = utcnow()
         if task.get('state') in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
-            for transient_key in ('poll_seen', 'dirty_old_groups', 'dirty_new_groups', 'metadata_enqueued'):
+            for transient_key in ('poll_seen', 'poll_series', 'dirty_old_groups', 'dirty_new_groups',
+                                  'metadata_enqueued', 'episode_group_titles', 'superseded_groups'):
                 task.pop(transient_key, None)
         with self.store.transaction() as tx:
             current = tx.get('tasks', task['id'])
@@ -499,20 +621,51 @@ class ScanService:
             yield from rows
             offset += len(rows)
 
-    def _dirty_target(self, task, item):
+    def _title_key_with_cached_identity(self, item):
         try:
-            if item.get('Type') in ('Movie', 'Series'):
-                return title_from_provider(item).key
-            if item.get('Type') == 'Episode':
-                series_id = str(item.get('SeriesId') or '')
-                if not series_id:
-                    return None
-                series = self.store.get('items:' + task['inventory_generation'], series_id)
-                if not series:
-                    return None
-                return title_from_provider(series).key
+            return title_from_provider(item).key
         except DomainError:
+            pass
+        if item.get('Type') not in ('Movie', 'Series'):
             return None
+        mtype = 'movie' if item.get('Type') == 'Movie' else 'tv'
+        providers = item.get('ProviderIds') or {}
+        resolved_ids = set()
+        for k, v in providers.items():
+            src = str(k).strip().lower()
+            if src in ('imdb', 'tvdb') and v is not None and str(v).strip():
+                cached = self.cache.get(f"identity:{src}:{str(v).strip()}:{mtype}")
+                if isinstance(cached, dict) and cached.get('id'):
+                    resolved_ids.add(str(cached['id']))
+        if len(resolved_ids) == 1:
+            try:
+                return TitleKey('themoviedb', mtype, next(iter(resolved_ids))).key
+            except DomainError:
+                return None
+        return None
+
+    def _dirty_target(self, task, item, emby_adapter=None, library_id=None):
+        if item.get('Type') in ('Movie', 'Series'):
+            return self._title_key_with_cached_identity(item)
+        if item.get('Type') == 'Episode':
+            series_id = str(item.get('SeriesId') or '')
+            if not series_id:
+                return None
+            poll_series = task.setdefault('poll_series', {})
+            if series_id in poll_series:
+                series = poll_series[series_id]
+            else:
+                series = self.store.get('items:' + task['inventory_generation'], series_id)
+                if not series and emby_adapter is not None and hasattr(emby_adapter, 'items_by_ids'):
+                    try:
+                        fetched = emby_adapter.items_by_ids(task['server']['id'], [series_id], library_id=library_id)
+                        series = next((it for it in (fetched or ()) if str(it.get('Id')) == series_id and it.get('Type') == 'Series'), None)
+                    except DomainError:
+                        series = None
+                poll_series[series_id] = series
+            if not series:
+                return None
+            return self._title_key_with_cached_identity(series)
         return None
 
     def _prefetch_work(self, work, adapter):
@@ -831,14 +984,25 @@ class ScanService:
             for item in self._items(task['generation']):
                 if item.get('Type') not in ('Movie', 'Series'):
                     continue
-                providers = item.get('ProviderIds') or {}
-                if any(str(k).lower() == 'tmdb' and v for k, v in providers.items()):
+                if extract_tmdb_ids(item):
                     continue
-                candidates = [(str(k).lower(), str(v)) for k, v in providers.items()
-                              if str(k).lower() in ('imdb', 'tvdb') and v]
-                if len(candidates) == 1:
-                    source, media_id = candidates[0]
+                providers = item.get('ProviderIds') or {}
+                by_src = {}
+                for k, v in providers.items():
+                    src = str(k).strip().lower()
+                    if src in ('imdb', 'tvdb') and v is not None and str(v).strip():
+                        by_src.setdefault(src, set()).add(str(v).strip())
+                if any(len(vals) > 1 for vals in by_src.values()):
+                    continue
+                ordered = [(src, next(iter(by_src[src]))) for src in ('imdb', 'tvdb') if src in by_src]
+                if len(ordered) == 1:
+                    source, media_id = ordered[0]
                     queue.append({'item_id': str(item['Id']), 'source': source, 'media_id': media_id,
+                                  'media_type': 'movie' if item.get('Type') == 'Movie' else 'tv'})
+                elif len(ordered) > 1:
+                    source, media_id = ordered[0]
+                    queue.append({'item_id': str(item['Id']), 'source': source, 'media_id': media_id,
+                                  'candidates': [{'source': s, 'media_id': m} for s, m in ordered],
                                   'media_type': 'movie' if item.get('Type') == 'Movie' else 'tv'})
             if len(queue) > 500:
                 task['errors'].append({'code': 'IDENTITY_QUEUE_LIMIT', 'target': str(len(queue))})
@@ -855,46 +1019,71 @@ class ScanService:
                 task['not_before'] = 0
                 return False
             work = queue[0]
-            cache_key = f"identity:{work['source']}:{work['media_id']}:{work['media_type']}"
-            data = self.cache.get(cache_key)
-            made_network = False
+            candidates = work.get('candidates') or [{'source': work['source'], 'media_id': work['media_id']}]
+            network_calls = 0
+            adapter = None
             try:
-                if data is None:
-                    adapter = self.metadata_factory()
-                    data = adapter.convert_identity(work['source'], work['media_id'], work['media_type'])
-                    self.cache.put(cache_key, data, 30 * 86400)
-                    made_network = True
+                resolved = []
+                last_err = None
+                for cand in candidates:
+                    c_src, c_mid = cand['source'], cand['media_id']
+                    cache_key = f"identity:{c_src}:{c_mid}:{work['media_type']}"
+                    data = self.cache.get(cache_key)
+                    if data is None:
+                        if adapter is None:
+                            adapter = self.metadata_factory()
+                        try:
+                            data = adapter.convert_identity(c_src, c_mid, work['media_type'])
+                            self.cache.put(cache_key, data, 30 * 86400)
+                            network_calls += 1
+                        except DomainError as sub_exc:
+                            network_calls += 1
+                            last_err = sub_exc
+                            continue
+                    if isinstance(data, dict) and data.get('id'):
+                        resolved.append((c_src, c_mid, data))
+                unique_ids = {str(r[2]['id']) for r in resolved}
+                if len(unique_ids) > 1:
+                    raise DomainError('IDENTITY_CONFLICT')
+                if not unique_ids:
+                    raise (last_err or DomainError('IDENTITY_CONVERSION_FAILED'))
+                chosen_src, chosen_mid, chosen_data = resolved[0]
                 with self.store.transaction() as tx:
                     item = tx.get('items:' + task['generation'], work['item_id'])
                     if item:
                         providers = dict(item.get('ProviderIds') or {})
-                        providers['Tmdb'] = str(data['id'])
+                        providers['Tmdb'] = str(chosen_data['id'])
                         item['ProviderIds'] = providers
-                        item['identity_conversion'] = {'source': work['source'], 'media_id': work['media_id'],
-                                                       'tmdb': str(data['id'])}
+                        item['identity_conversion'] = {'source': chosen_src, 'media_id': chosen_mid,
+                                                       'tmdb': str(chosen_data['id'])}
                         tx.put('items:' + task['generation'], work['item_id'], item)
             except DomainError as exc:
-                made_network = True
+                network_calls = max(1, network_calls)
                 task['errors'].append({'code': exc.code, 'target': work['item_id'], 'work': {'kind': 'identity', **work}})
             except Exception:
-                made_network = True
+                network_calls = max(1, network_calls)
                 task['errors'].append({'code': 'IDENTITY_CONVERSION_FAILED', 'target': work['item_id'],
                                        'work': {'kind': 'identity', **work}})
             queue.pop(0)
             task['identity_done'] = int(task.get('identity_done', 0)) + 1
             if not queue:
                 task['phase'] = task.get('post_identity_phase', 'index')
-            if made_network:
-                task['requests'] += 1
-                task['not_before'] = time.time() + (60.0 / self.config['tmdb_rpm'])
-            else:
-                task['not_before'] = 0
-            return made_network
+            if network_calls > 0:
+                task['requests'] += network_calls
+                task['not_before'] = time.time() + (network_calls * 60.0 / self.config['tmdb_rpm'])
+                return True
+            task['not_before'] = 0
+            return False
         elif phase == 'changed':
             lib = task['libraries'][task['library_index']]
-            page = self.emby_factory().changed_page(task['server']['id'], lib['id'], task['offset'],
-                                                    self.config['emby_page_size'], task.get('since'))
+            emby = self.emby_factory()
+            page = emby.changed_page(task['server']['id'], lib['id'], task['offset'],
+                                     self.config['emby_page_size'], task.get('since'))
             total = validate_page(page, task['offset'], task['total'])
+            poll_series = task.setdefault('poll_series', {})
+            for row_item in page['Items']:
+                if row_item.get('Type') == 'Series' and row_item.get('Id'):
+                    poll_series[str(row_item['Id'])] = row_item
             with self.store.transaction() as tx:
                 for item in page['Items']:
                     item_id = str(item.get('Id') or '')
@@ -902,7 +1091,7 @@ class ScanService:
                     if not item_id or seen_key in task.get('poll_seen', {}):
                         raise DomainError('POLL_PAGINATION_DRIFT')
                     task.setdefault('poll_seen', {})[seen_key] = 1
-                    key = self._dirty_target(task, item)
+                    key = self._dirty_target(task, item, emby_adapter=emby, library_id=lib['id'])
                     if not key:
                         previous = tx.get('items:' + task['inventory_generation'], item_id)
                         if previous and semantic(previous) == semantic(item):
@@ -950,6 +1139,7 @@ class ScanService:
                     })
                     tx.put('state', 'poll_state', state)
             task.pop('poll_seen', None)
+            task.pop('poll_series', None)
             if incomplete:
                 raise DomainError('POLL_INCOMPLETE')
             task['state'] = 'SUCCEEDED'
@@ -959,7 +1149,8 @@ class ScanService:
         elif phase == 'index':
             all_items = list(self._items(task['generation']))
             inventory = build_inventory(all_items, multi_episode_limit=self._multi_ep_limit(),
-                                        emby_version=task['server'].get('version'))
+                                        emby_version=task['server'].get('version'),
+                                        strict_identity_scope=self._strict_identity())
             series = {}
             by_title = {}
             for item in all_items:
@@ -975,9 +1166,12 @@ class ScanService:
                 if item.get('Type') == 'Episode' and item.get('SeriesId') in series:
                     by_title.setdefault(series[item['SeriesId']], []).append(item)
             task['uncertain_types'] = sorted(inventory.uncertain_types)
+            task['hard_uncertain_types'] = sorted(inventory.hard_uncertain_types)
+            task['unidentified_years'] = {k: sorted((y for y in v if y is not None)) + ([None] if None in v else [])
+                                          for k, v in inventory.unidentified_years.items()}
             if task['kind'] == 'target_refresh':
                 task['metadata_queue'] = self._refresh_metadata_queue(task, inventory)
-                task['refreshed_groups'] = []
+                task['refreshed_groups'] = list(task.pop('superseded_groups', []))
                 task['post_metadata_phase'] = 'rebuild_groups'
                 task['phase'] = 'metadata' if task['metadata_queue'] else 'rebuild_groups'
             else:
@@ -1001,8 +1195,12 @@ class ScanService:
         elif phase == 'rebuild_index':
             inventory = build_inventory(list(self._items(task['inventory_generation'])),
                                         multi_episode_limit=self._multi_ep_limit(),
-                                        emby_version=task['server'].get('version'))
+                                        emby_version=task['server'].get('version'),
+                                        strict_identity_scope=self._strict_identity())
             task['uncertain_types'] = sorted(inventory.uncertain_types)
+            task['hard_uncertain_types'] = sorted(inventory.hard_uncertain_types)
+            task['unidentified_years'] = {k: sorted((y for y in v if y is not None)) + ([None] if None in v else [])
+                                          for k, v in inventory.unidentified_years.items()}
             mismatch_diags = self._season_mismatch_diagnostics(
                 task['inventory_generation'], (task.get('server') or {}).get('version'))
             with self.store.transaction() as tx:
@@ -1084,6 +1282,9 @@ class ScanService:
                     'existence_contract': existence_contract,
                     'metadata_complete': not task['errors'],
                     'metadata_pending_count': len(task.get('metadata_warnings', [])),
+                    'uncertain_types': task.get('uncertain_types', []),
+                    'hard_uncertain_types': task.get('hard_uncertain_types', []),
+                    'unidentified_years': task.get('unidentified_years', {}),
                     'server': task['server'], 'libraries': task['libraries'],
                     'summary': report_summary,
                 })
@@ -1096,7 +1297,11 @@ class ScanService:
                     poll_state = tx.get('state', 'poll_state', {}) or {}
                     poll_state['reconcile_required'] = {'required': False}
                     poll_state['last_reconcile_at'] = utcnow()
-                    poll_state['watermark'] = max(poll_state.get('watermark') or '', task['created_at'])
+                    poll_state['watermark'] = advance_watermark(
+                        poll_state.get('watermark') or '',
+                        start=task['created_at'],
+                        complete=True, enqueued=True, persisted=True, contract_matches=True,
+                    )
                     tx.put('state', 'poll_state', poll_state)
             if self.notifier is not None and old_groups_for_notify is not None and new_groups_for_notify is not None:
                 try:
@@ -1223,18 +1428,71 @@ class ScanService:
             else:
                 if 'seasons' not in data:
                     raise DomainError('METADATA_PENDING')
-                for season in data['seasons']:
-                    n = season.get('season_number')
-                    if type(n) is not int or n < 0:
-                        raise DomainError('NUMBERING_SUSPECT')
-                    if n == 0 and not self.config['include_specials']:
-                        continue
-                    self._enqueue_metadata(task, {'kind': 'season', 'id': media_id, 'season': n,
-                        'title': data.get('name', ''),
-                        'original_title': data.get('original_name') or data.get('original_title'),
-                        'poster': data.get('poster_path'),
-                        'historical': work.get('historical', False),
-                        'force_refresh': work.get('force_refresh', False)})
+                inv_gen = task.get('inventory_generation', generation)
+                title_items = (self.store.get('title_items:' + inv_gen, work['key'], {'items': []}) or {}).get('items') or ()
+                server_ver = (task.get('server') or {}).get('version')
+                matched_eg = self._match_episode_group(media_id, data, title_items, server_ver, adapter=adapter)
+                if matched_eg:
+                    eg_seasons_sorted = sorted(matched_eg['seasons'])
+                    task.setdefault('episode_group_titles', {})[str(media_id)] = eg_seasons_sorted
+                    orig = data.get('original_name') or data.get('original_title')
+                    series_info = {'series_year': str(data.get('first_air_date') or '')[:4] or None,
+                                   'original_title': orig,
+                                   'vote_average': data.get('vote_average'), 'vote_count': data.get('vote_count')}
+                    for s_num in eg_seasons_sorted:
+                        expected = []
+                        for ep in matched_eg['seasons'][s_num]:
+                            unit = Unit(TitleKey('themoviedb', 'tv', media_id), s_num, ep['episode_number'])
+                            expected.append((unit, {'title': data.get('name', ''), **series_info,
+                                                    'episode_title': ep.get('name'), 'date': ep.get('air_date')}))
+                        season_work = {
+                            'kind': 'season', 'id': media_id, 'season': s_num,
+                            'title': data.get('name', ''), 'original_title': orig,
+                            'poster': data.get('poster_path'), 'historical': work.get('historical', False),
+                            'episode_group': {'id': matched_eg['id'], 'name': matched_eg['name']},
+                        }
+                        self._group(task, f'tv:{media_id}:{s_num}', data.get('name', ''), data.get('poster_path'),
+                                    expected, season_work)
+                    # Purge or suppress stale regular seasons from source/current generation when aligned to an episode group
+                    prefix = f'tv:{media_id}:'
+                    keep_keys = {f'tv:{media_id}:{s}' for s in eg_seasons_sorted}
+                    if self.config['include_specials']:
+                        keep_keys.add(f'tv:{media_id}:0')
+                    if hasattr(self.store, 'records_with_prefixes'):
+                        cur_keys = [gk for gk, _ in self.store.records_with_prefixes('groups:' + generation, (prefix,))]
+                        src_keys = ([gk for gk, _ in self.store.records_with_prefixes('groups:' + task['source_generation'], (prefix,))]
+                                    if task.get('source_generation') else [])
+                    else:
+                        cur_keys = [gk for gk in self.store.keys('groups:' + generation) if gk.startswith(prefix)]
+                        src_keys = ([gk for gk in self.store.keys('groups:' + task['source_generation']) if gk.startswith(prefix)]
+                                    if task.get('source_generation') else [])
+                    stale_cur = [gk for gk in cur_keys if gk not in keep_keys]
+                    if stale_cur:
+                        with self.store.transaction() as tx:
+                            for gk in stale_cur:
+                                tx.remove('groups:' + generation, gk)
+                    if task['kind'] == 'target_refresh':
+                        for gk in src_keys:
+                            if gk not in keep_keys and gk not in task.get('refreshed_groups', ()):
+                                task.setdefault('refreshed_groups', []).append(gk)
+                    if self.config['include_specials'] and any(s.get('season_number') == 0 for s in data['seasons'] if isinstance(s, dict)):
+                        self._enqueue_metadata(task, {'kind': 'season', 'id': media_id, 'season': 0,
+                            'title': data.get('name', ''), 'original_title': orig,
+                            'poster': data.get('poster_path'), 'historical': work.get('historical', False),
+                            'force_refresh': work.get('force_refresh', False)})
+                else:
+                    for season in data['seasons']:
+                        n = season.get('season_number')
+                        if type(n) is not int or n < 0:
+                            raise DomainError('NUMBERING_SUSPECT')
+                        if n == 0 and not self.config['include_specials']:
+                            continue
+                        self._enqueue_metadata(task, {'kind': 'season', 'id': media_id, 'season': n,
+                            'title': data.get('name', ''),
+                            'original_title': data.get('original_name') or data.get('original_title'),
+                            'poster': data.get('poster_path'),
+                            'historical': work.get('historical', False),
+                            'force_refresh': work.get('force_refresh', False)})
         elif work['kind'] == 'collection':
             cache_key = 'collection:' + str(work['id'])
             data = self._metadata_value(work, cache_key, 7 * 86400,
@@ -1249,6 +1507,8 @@ class ScanService:
             series_rec = self.cache.get_record(series_cache_key) or {}
             tmdb_seasons = tmdb_season_numbers(series_rec.get('value'))
             is_regular = type(work.get('season')) is int and work['season'] >= 1
+            if is_regular and str(work.get('id')) in (task.get('episode_group_titles') or {}):
+                return
             if is_regular and tmdb_seasons is not None and work['season'] not in tmdb_seasons and not work.get('force_refresh'):
                 if task.get('kind') == 'metadata_retry':
                     self._rebuild_series_groups_for_mismatch(task, str(work['id']))
@@ -1323,16 +1583,27 @@ class ScanService:
             items.extend(self.store.get('title_items:' + task.get('inventory_generation', task['generation']), title_key, {'items': []})['items'])
         inventory = build_inventory(items, complete=verified,
                                     multi_episode_limit=self._multi_ep_limit(),
-                                    emby_version=task['server'].get('version'))
+                                    emby_version=task['server'].get('version'),
+                                    strict_identity_scope=self._strict_identity())
         inventory.uncertain_types.update(task.get('uncertain_types', []))
+        inventory.hard_uncertain_types.update(task.get('hard_uncertain_types', []))
+        for mtype, yrs in (task.get('unidentified_years') or {}).items():
+            inventory.unidentified_years.setdefault(mtype, set()).update(yrs)
         mismatch_titles = set()
+        eg_seasons = None
+        if work.get('episode_group'):
+            eg_rec = self.cache.get(f"episode_groups:{work.get('id')}") or []
+            eg_match = next((g for g in eg_rec if str(g.get('id')) == str(work['episode_group'].get('id'))), None)
+            if eg_match:
+                eg_seasons = {int(k) for k in (eg_match.get('seasons') or {}).keys()}
         for tkey in title_keys:
             if ':tv:' not in tkey:
                 continue
             t_rec = self.cache.get_record('title:' + tkey)
             tmdb_seasons = tmdb_season_numbers((t_rec or {}).get('value'))
-            if tmdb_seasons is not None and any(
-                u.title.key == tkey and type(u.season) is int and u.season >= 1 and u.season not in tmdb_seasons
+            allowed_seasons = (set(tmdb_seasons) | eg_seasons) if (tmdb_seasons is not None and eg_seasons) else tmdb_seasons
+            if allowed_seasons is not None and any(
+                u.title.key == tkey and type(u.season) is int and u.season >= 1 and u.season not in allowed_seasons
                 for u in inventory.evidence
             ):
                 mismatch_titles.add(tkey)
@@ -1363,6 +1634,7 @@ class ScanService:
             'historical': work.get('historical', False),
             'season': work.get('season'),
             'metadata_stale': work.get('metadata_stale'),
+            **({'episode_group': work['episode_group']} if work.get('episode_group') else {}),
         }
         with self.store.transaction() as tx:
             tx.put('groups:' + task['generation'], key, group)

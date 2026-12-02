@@ -466,81 +466,147 @@ function fallbackInitial(ch: string): string {
 }
 
 function isHanzi(code: number): boolean {
-  return (code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)
+  return (code >= 0x4e00 && code <= 0x9fff)
+    || (code >= 0x3400 && code <= 0x4dbf)
+    || (code >= 0x20000 && code <= 0x323af)
+    || (code >= 0xf900 && code <= 0xfaff)
 }
 
 const PINYIN_CACHE_MAX = 8192
-const PINYIN_CACHE = new Map<string, string>()
+const MAX_POLYPHONE_COMBOS = 16
+interface PinyinEntry {
+  plain: string
+  bound: string
+}
 
-/**
- * Return space-separated searchable pinyin tokens for Chinese text:
- * - continuous full pinyin (`liulangdiqiu`)
- * - space-separated syllables (`liu lang di qiu`)
- * - continuous initials (`lldq`)
- * - alternate polyphone full/initials forms when present (capped for memory safety)
- */
-export function pinyinTokens(text: unknown): string {
-  const raw = String(text ?? '')
-  if (!raw) return ''
-  const cached = PINYIN_CACHE.get(raw)
-  if (cached !== undefined) return cached
+interface SegmentChoice {
+  full: string[]
+  init: string[]
+  spaced: string
+}
+
+interface TokenizedSegments {
+  hasHanzi: boolean
+  segments: SegmentChoice[]
+}
+
+const PINYIN_CACHE = new Map<string, PinyinEntry>()
+
+function tokenizeSegments(raw: string): TokenizedSegments {
   let hasHanzi = false
-  const fullParts: string[] = []
-  const spacedParts: string[] = []
-  const initials: string[] = []
-  const altFullParts: string[] = []
-  const altInitials: string[] = []
-  let hasAlt = false
+  const segments: SegmentChoice[] = []
+  let asciiBuf = ''
+  let asciiIsAlpha = false
+
+  const flushAscii = () => {
+    if (!asciiBuf) return
+    const lower = asciiBuf.toLowerCase()
+    segments.push({
+      full: [lower],
+      init: [asciiIsAlpha ? lower[0] : lower],
+      spaced: lower,
+    })
+    asciiBuf = ''
+  }
 
   for (const ch of raw) {
     const code = ch.codePointAt(0) || 0
     if (isHanzi(code)) {
+      flushAscii()
       hasHanzi = true
       const readings = CHAR_MAP.get(ch)
       if (readings && readings.length) {
-        const primary = readings[0]
-        fullParts.push(primary)
-        spacedParts.push(primary)
-        initials.push(primary[0])
-        if (readings.length > 1) {
-          hasAlt = true
-          const alt = readings[1]
-          altFullParts.push(alt)
-          altInitials.push(alt[0])
-        } else {
-          altFullParts.push(primary)
-          altInitials.push(primary[0])
-        }
+        const uniqFull = [...new Set(readings)]
+        const uniqInit = [...new Set(readings.map(r => r[0]))]
+        segments.push({ full: uniqFull, init: uniqInit, spaced: readings[0] })
       } else {
         const init = fallbackInitial(ch)
         if (init) {
-          initials.push(init)
-          altInitials.push(init)
-          spacedParts.push(init)
-          fullParts.push(init)
-          altFullParts.push(init)
+          segments.push({ full: [init], init: [init], spaced: init })
         }
       }
-    } else if (/[0-9a-zA-Z]/.test(ch)) {
-      const lower = ch.toLowerCase()
-      fullParts.push(lower)
-      altFullParts.push(lower)
-      initials.push(lower)
-      altInitials.push(lower)
-    } else if (spacedParts.length && spacedParts[spacedParts.length - 1] !== ' ') {
-      spacedParts.push(' ')
+    } else if ((code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+      const isAlpha = code >= 0x41
+      if (asciiBuf && asciiIsAlpha !== isAlpha) flushAscii()
+      asciiIsAlpha = isAlpha
+      asciiBuf += ch
+    } else {
+      flushAscii()
     }
   }
-  let result = ''
-  if (hasHanzi) {
-    const tokens = [fullParts.join(''), initials.join(''), spacedParts.join(' ')]
-    if (hasAlt) tokens.push(altFullParts.join(''), altInitials.join(''))
-    result = tokens.filter(Boolean).join(' ')
+  flushAscii()
+  return { hasHanzi, segments }
+}
+
+function expandBounded(choicesList: string[][], maxCombos = MAX_POLYPHONE_COMBOS): string[][] {
+  let acc: string[][] = [[]]
+  for (const choices of choicesList) {
+    const next: string[][] = []
+    for (const prefix of acc) {
+      for (const item of choices) {
+        next.push([...prefix, item])
+        if (next.length >= maxCombos) break
+      }
+      if (next.length >= maxCombos) break
+    }
+    acc = next
   }
+  return acc
+}
+
+function buildPinyinEntry(raw: string): PinyinEntry {
+  const cached = PINYIN_CACHE.get(raw)
+  if (cached !== undefined) return cached
+  const { hasHanzi, segments } = tokenizeSegments(raw)
+  let plain = ''
+  let bound = ''
+  if (hasHanzi && segments.length) {
+    const fullCombos = expandBounded(segments.map(s => s.full))
+    const initCombos = expandBounded(segments.map(s => s.init))
+    const plainSet = new Set<string>()
+    const boundSet = new Set<string>()
+    for (const combo of fullCombos) {
+      plainSet.add(combo.join(''))
+      for (let i = 0; i < combo.length; i++) {
+        boundSet.add('\x01' + combo.slice(i).join(''))
+      }
+    }
+    for (const combo of initCombos) {
+      plainSet.add(combo.join(''))
+      for (let i = 0; i < combo.length; i++) {
+        boundSet.add('\x01' + combo.slice(i).join(''))
+      }
+    }
+    plainSet.add(segments.map(s => s.spaced).join(' '))
+    plain = [...plainSet].filter(Boolean).join(' ')
+    bound = [...boundSet].join(' ')
+  }
+  const entry = { plain, bound }
   if (PINYIN_CACHE.size >= PINYIN_CACHE_MAX) {
     const oldest = PINYIN_CACHE.keys().next().value
     if (oldest !== undefined) PINYIN_CACHE.delete(oldest)
   }
-  PINYIN_CACHE.set(raw, result)
-  return result
+  PINYIN_CACHE.set(raw, entry)
+  return entry
+}
+
+/**
+ * Return space-separated searchable pinyin tokens for Chinese text:
+ * - continuous full pinyin (`liulangdiqiu`) across bounded polyphone combinations
+ * - space-separated syllables (`liu lang di qiu`)
+ * - continuous initials (`lldq`) across bounded polyphone combinations
+ */
+export function pinyinTokens(text: unknown): string {
+  const raw = String(text ?? '')
+  if (!raw) return ''
+  return buildPinyinEntry(raw).plain
+}
+
+/**
+ * Return syllable-boundary-anchored (`\x01`) pinyin suffixes to prevent cross-syllable false matches.
+ */
+export function pinyinBoundTokens(text: unknown): string {
+  const raw = String(text ?? '')
+  if (!raw) return ''
+  return buildPinyinEntry(raw).bound
 }

@@ -147,6 +147,8 @@ function onSaveSettings() {
         <label><input v-model="settingsDraft.subscription_enabled" type="checkbox"> 允许在页面确认后创建订阅</label>
         <label><input v-model="settingsDraft.include_specials" type="checkbox"> 包含特别篇 Season 0</label>
         <label><input v-model="settingsDraft.poll_incremental" type="checkbox"> 启用增量轮询</label>
+        <label><input v-model="settingsDraft.strict_identity_scope" type="checkbox"> 严格未识别阻断</label>
+        <label><input v-model="settingsDraft.use_episode_groups" type="checkbox"> 启用剧集组自动对齐</label>
         <label class="mg-span-full">
           <input v-model="settingsDraft.notify_new_gaps" type="checkbox">
           发现新增确定缺口时发送 MoviePilot 通知（仅局部增量/刷新触发，首次扫描不推，尊重静默时段）

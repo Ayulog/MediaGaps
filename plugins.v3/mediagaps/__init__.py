@@ -23,7 +23,7 @@ class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
     plugin_desc = 'Emby 跨库库存核对与媒体缺口工作台；STRM 与本地统一识别，支持一键补缺与洗版'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.5.2'
+    plugin_version = '0.5.3'
     plugin_author = 'MediaGaps'
     author_url = 'https://github.com/Ayulog/MediaGaps'
     plugin_config_prefix = 'mediagaps_'
@@ -120,6 +120,7 @@ class MediaGaps(_PluginBase):
             self.target_refresh = TargetRefresh(
                 self.store, self._emby_factory, self.context,
                 multi_episode_limit=self.config['multi_episode_limit'],
+                strict_identity_scope=self.config.get('strict_identity_scope', True),
             )
             self.coverage = SubscriptionCoverage(
                 SubscriptionReadAdapter(), store=self.store,
@@ -152,17 +153,19 @@ class MediaGaps(_PluginBase):
         self._raw_groups_cache = None
 
     def bump_ignore_revision(self):
-        self.invalidate_catalog_cache()
         if not self.store:
+            self.invalidate_catalog_cache()
             return
         with self.store.transaction() as tx:
             revisions = tx.get('state', 'revisions', {}) or {}
-            revisions['ignore'] = int(revisions.get('ignore', 1)) + 1
+            new_rev = int(revisions.get('ignore', 1)) + 1
+            revisions['ignore'] = new_rev
             context = tx.get('state', 'context', {}) or {}
-            context['ignore_revision'] = revisions['ignore']
+            context['ignore_revision'] = new_rev
             tx.put('state', 'revisions', revisions)
             tx.put('state', 'context', context)
-            self.context['ignore_revision'] = revisions['ignore']
+        self.context['ignore_revision'] = new_rev
+        self.invalidate_catalog_cache()
 
     def quick_subscribe_add(self, options, media_type, username):
         return SubscriptionCreateAdapter().create_quick(options, media_type, username)

@@ -46,6 +46,8 @@ ERROR_MESSAGES = {
     'PLUGIN_DISABLED': '插件当前已禁用，请先在设置中启用',
     'INVALID_TARGET': '目标媒体标识无效',
     'STORAGE_UNAVAILABLE': 'Emby 适配器当前不可用',
+    'IDENTITY_CONFLICT': '条目的外部身份（IMDb / TVDB）映射到不同 TMDB ID，请在 Emby 中核对修正',
+    'IDENTITY_CONVERSION_FAILED': '外部身份转换 TMDB 失败，请稍后重试或在 Emby 中补全 TMDB ID',
 }
 
 
@@ -126,6 +128,7 @@ class QuickSubscribeTarget(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     year: int | str | None = None
     season: int | None = None
+    episode_group: str | None = Field(default=None, max_length=64)
     best_version: bool = False
 
 
@@ -552,7 +555,7 @@ class API:
         if coverage:
             coverage._load(ttl)
         catalog_rev = int(active.get('catalog_revision', 0))
-        key = ('catalog-v6', self.plugin.context.get('scope_id'), active.get('generation'),
+        key = ('catalog-v7', self.plugin.context.get('scope_id'), active.get('generation'),
                catalog_rev, self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         etag = digest(list(key))[:24]
         if client_etag and client_etag == etag:
@@ -641,13 +644,16 @@ class API:
                 seen_sub_ids.add(key_sub)
                 compact_subs.append(_compact_sub(sub))
 
-            def _row_covered(r, _matched=matched_subs, _is_tv=is_tv):
+            group_eg = group.get('episode_group') if isinstance(group.get('episode_group'), dict) else None
+            group_eg_id = str(group_eg['id']) if group_eg and group_eg.get('id') else None
+
+            def _row_covered(r, _matched=matched_subs, _is_tv=is_tv, _eg_id=group_eg_id):
                 if r.get('covered'):
                     return True
                 if r.get('inventory_state') in ('missing', 'unverified'):
                     if not _is_tv or r.get('media_type') == 'movie':
                         return bool(sub_index.get(subscription_key(r), []))
-                    return any(_episode_covered(r.get('episode'), sub) for sub in _matched)
+                    return any(_episode_covered(r.get('episode'), sub, expected_group=_eg_id) for sub in _matched)
                 return False
 
             missing_or_unverified_rows = [
@@ -670,6 +676,7 @@ class API:
                         'title': group.get('title') or first_row.get('title') or '',
                         'year': first_row.get('year') if first_row.get('year') is not None else group_year,
                         'season': season,
+                        **({'episode_group': group_eg_id} if group_eg_id else {}),
                     }]
                     if missing_or_unverified_rows and not group_covered
                     else []
@@ -708,6 +715,7 @@ class API:
                 'vote_count': first_row.get('vote_count') if is_tv else None,
                 'poster': group.get('poster'),
                 'season': season,
+                **({'episode_group': group_eg} if group_eg else {}),
                 'library_ids': sorted(lib_ids),
                 'historical': bool(group.get('historical')),
                 'ignored': all(r.get('ignored') for r in rows) if rows else False,
@@ -960,20 +968,23 @@ class API:
         row = self._owned('quick_actions', record_id, user)
         return response(QuickActionLog.result(row))
 
-    def _quick_target_rows(self, target):
+    def _quick_target_group_info(self, target):
         if target['media_type'] != 'tv':
-            return []
+            return [], None
         active = self.store.get('state', 'active') or {}
         if not active.get('generation'):
-            return []
+            return [], target.get('episode_group')
         group = self.store.get('groups:' + active['generation'],
                                f"tv:{target['media_id']}:{target['season']}")
         if not group:
-            return []
+            return [], target.get('episode_group')
         self._prepare_groups([group], active)
-        return [row for row in group.get('rows', []) if not row.get('ignored')
+        eg = group.get('episode_group')
+        eg_id = str(eg['id']) if isinstance(eg, dict) and eg.get('id') else target.get('episode_group')
+        rows = [row for row in group.get('rows', []) if not row.get('ignored')
                 and row.get('eligibility') == 'eligible'
                 and row.get('inventory_state') in ('missing', 'unverified')]
+        return rows, eg_id
 
     def _quick_existing_result(self, target, matches, intent):
         if not matches:
@@ -990,15 +1001,17 @@ class API:
                         '已有普通订阅，不能自动转换为洗版；请在 MP 管理订阅中处理')
             active_matches = upgraded
         if target['media_type'] == 'tv':
-            missing = self._quick_target_rows(target)
+            missing, expected_eg = self._quick_target_group_info(target)
             if missing:
                 uncovered = [row.get('episode') for row in missing
-                             if not any(_episode_covered(row.get('episode'), sub) for sub in active_matches)]
+                             if not any(_episode_covered(row.get('episode'), sub, expected_group=expected_eg) for sub in active_matches)]
                 if uncovered:
                     eps = ', '.join(f'E{int(e):02d}' for e in uncovered[:12] if e is not None)
                     return ('CONFLICT_EXISTING_RANGE', first.get('id'),
                             f'现有订阅未覆盖 {eps or "当前缺口"}；请在 MP 管理订阅中核对范围，本次未修改')
-            elif any(any(row.get(k) not in (None, '', 0) for k in ('start_episode', 'total_episode', 'episode_group')) for row in active_matches):
+            elif any(any(row.get(k) not in (None, '', 0) for k in ('start_episode', 'total_episode'))
+                     or ('' if row.get('episode_group') in (None, '', 0, '0') else str(row.get('episode_group')).strip()) != ('' if expected_eg in (None, '', 0, '0') else str(expected_eg).strip())
+                     for row in active_matches):
                 return ('CONFLICT_EXISTING_RANGE', first.get('id'),
                         '已有带范围限制的订阅，当前没有可核对的缺集报告；请在 MP 管理订阅中核对')
         return ('SKIPPED_EXISTING', active_matches[0].get('id'), '已在订阅中，未重复创建或修改')
@@ -1022,7 +1035,10 @@ class API:
             if identity in seen:
                 continue
             seen.add(identity)
-            unique.append(dict(target.model_dump(), media_source=source, media_id=str(target.media_id), season=season))
+            dumped = target.model_dump()
+            if not dumped.get('episode_group'):
+                dumped.pop('episode_group', None)
+            unique.append(dict(dumped, media_source=source, media_id=str(target.media_id), season=season))
         log = QuickActionLog(self.store)
         batch, execute = log.begin(who, body.intent, unique, idempotency_key)
         if not execute:
@@ -1046,6 +1062,8 @@ class API:
         for target in unique:
             started = time.perf_counter()
             options = {key: target.get(key) for key in ('title', 'media_source', 'media_id', 'season')}
+            if target.get('episode_group'):
+                options['episode_group'] = str(target['episode_group'])
             options['year'] = str(target['year']) if target.get('year') not in (None, '') else None
             options['best_version'] = 1 if body.intent == 'upgrade' or target.get('best_version') else 0
             options['best_version_full'] = 0

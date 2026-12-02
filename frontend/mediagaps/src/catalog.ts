@@ -1,4 +1,4 @@
-import { pinyinTokens } from './pinyin.ts'
+import { pinyinBoundTokens } from './pinyin.ts'
 
 export type CatalogItem = Record<string, any>
 
@@ -77,7 +77,7 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
   const include: string[] = []
   const exclude: string[] = []
   for (const raw of String(query || '').trim().toLocaleLowerCase().split(/\s+/)) {
-    if (!raw) continue
+    if (!raw || raw === '-') continue
     if (raw.startsWith('-') && raw.length > 1) exclude.push(raw.slice(1))
     else include.push(raw)
   }
@@ -86,13 +86,19 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
 
 export interface SearchDoc {
   text: string
+  pinyin?: string
   exact: string[]
 }
 
+const YEAR_TOKEN_RE = /^(18|19|20|21)\d{2}$/
+
 export function tokenMatchesDoc(doc: SearchDoc, token: string): boolean {
   if (doc.text.includes(token)) return true
+  if (doc.pinyin && doc.pinyin.includes('\x01' + token)) return true
+  const yearLike = YEAR_TOKEN_RE.test(token)
   for (const val of doc.exact) {
-    if (val === token || (token.length >= 4 && val.includes(token))) return true
+    if (val === token) return true
+    if (!yearLike && token.length >= 4 && val.includes(token)) return true
   }
   return false
 }
@@ -104,21 +110,22 @@ export function matchesSearchTokens(doc: string | SearchDoc, parsed: ParsedSearc
   return true
 }
 
-function searchDoc(textValues: unknown[], exactValues: unknown[] = []): SearchDoc {
+export function searchDoc(textValues: unknown[], exactValues: unknown[] = []): SearchDoc {
   const parts: string[] = []
+  const pyParts: string[] = []
   for (const value of textValues) {
     if (value === null || value === undefined || value === '') continue
     const text = String(value)
     parts.push(text)
-    const py = pinyinTokens(text)
-    if (py) parts.push(py)
+    const py = pinyinBoundTokens(text)
+    if (py) pyParts.push(py)
   }
   const exact: string[] = []
   for (const value of exactValues) {
     if (value === null || value === undefined || value === '') continue
     exact.push(String(value).toLocaleLowerCase())
   }
-  return { text: parts.join(' ').toLocaleLowerCase(), exact }
+  return { text: parts.join(' ').toLocaleLowerCase(), pinyin: pyParts.join(' '), exact }
 }
 
 export function targetKey(target: CatalogItem) {
@@ -138,11 +145,15 @@ export function uniqueTargets(targets: CatalogItem[]) {
 }
 
 export function targetFromItem(item: CatalogItem) {
+  const egId = item.media_type === 'tv'
+    ? (typeof item.episode_group === 'string' ? item.episode_group : item.episode_group?.id)
+    : undefined
   return {
     key: item.key, media_source: item.media_source || 'themoviedb',
     media_type: item.media_type || 'movie', media_id: String(item.media_id),
     title: item.title || '', year: item.year ?? null,
     season: item.media_type === 'tv' ? item.season ?? null : null,
+    ...(egId ? { episode_group: String(egId) } : {}),
   }
 }
 
@@ -360,7 +371,7 @@ function matchingCollection(card: CatalogItem, p: CatalogPreferences, parsed: Pa
     if (hasSearch) {
       const mDoc: SearchDoc = m._search ?? searchDoc([m.title, m.original_title], [m.media_id, m.year])
       if (parsed.exclude.some(tok => tokenMatchesDoc(mDoc, tok))) return false
-      const combined: SearchDoc = { text: `${groupDoc.text} ${mDoc.text}`, exact: [...groupDoc.exact, ...mDoc.exact] }
+      const combined: SearchDoc = { text: `${groupDoc.text} ${mDoc.text}`, pinyin: `${groupDoc.pinyin || ''} ${mDoc.pinyin || ''}`, exact: [...groupDoc.exact, ...mDoc.exact] }
       if (!parsed.include.every(tok => tokenMatchesDoc(combined, tok))) return false
     }
     const state = m.eligibility === 'eligible' ? m.inventory_state : null

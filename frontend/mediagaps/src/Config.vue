@@ -26,6 +26,8 @@ const config = ref<any>({
   reconcile_cycle_days: 7,
   poll_incremental: true,
   notify_new_gaps: false,
+  strict_identity_scope: true,
+  use_episode_groups: true,
   quiet_hours: '',
   cache_size_mib: 256,
   keep_generations: 5,
@@ -78,7 +80,7 @@ onUnmounted(() => { observer?.disconnect() })
 
 <template>
   <section ref="rootEl" class="mg-config" :data-theme="theme">
-    <h2>MediaGaps 设置 <small>0.5.2</small></h2>
+    <h2>MediaGaps 设置 <small>0.5.3</small></h2>
     <p class="mg-lead">支持 Emby 4.8+ 媒体库缺口核对；启用后请在媒体缺口页面点击“首次扫描”。多 Emby 服务器及排除媒体库可在插件页面“扫描与设置”中选择。</p>
 
     <div class="mg-config-checks">
@@ -86,6 +88,8 @@ onUnmounted(() => { observer?.disconnect() })
       <label><input v-model="config.subscription_enabled" type="checkbox"> 允许点击补缺 / 洗版后创建订阅</label>
       <label><input v-model="config.include_specials" type="checkbox"> 包含特别篇 Season 0</label>
       <label><input v-model="config.poll_incremental" type="checkbox"> 启用增量轮询</label>
+      <label><input v-model="config.strict_identity_scope" type="checkbox"> 严格未识别阻断</label>
+      <label><input v-model="config.use_episode_groups" type="checkbox"> 启用剧集组自动对齐</label>
       <label><input v-model="config.notify_new_gaps" type="checkbox"> 发现新增确定缺口时发送 MoviePilot 通知（首扫不推，尊重静默时段）</label>
     </div>
 

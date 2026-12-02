@@ -10,23 +10,41 @@ from .ledger import utcnow, digest
 
 
 class TargetRefresh:
-    def __init__(self, store, emby_factory, context, multi_episode_limit=100):
+    def __init__(self, store, emby_factory, context, multi_episode_limit=100, strict_identity_scope=True):
         self.store, self.emby_factory, self.context = store, emby_factory, context
         self.multi_episode_limit = int(multi_episode_limit or 100)
+        self.strict_identity_scope = bool(strict_identity_scope)
+
+    def _find_unit_group(self, gen, key):
+        ns = 'groups:' + gen
+        parts = str(key or '').split(':')
+        candidates = []
+        if len(parts) == 5 and parts[1] == 'tv':
+            grp = self.store.get(ns, f'tv:{parts[2]}:{parts[3]}')
+            if grp:
+                candidates.append(grp)
+        elif len(parts) == 3 and parts[1] == 'movie':
+            grp = self.store.get(ns, f'movie:{parts[2]}')
+            if grp:
+                candidates.append(grp)
+            if hasattr(self.store, 'records_with_prefixes'):
+                candidates.extend(g for _, g in self.store.records_with_prefixes(ns, ('collection:',)))
+        for candidate in candidates:
+            for item in candidate.get('rows', []):
+                if item.get('key') == key:
+                    return candidate, item
+        for candidate in self.store.list_all(ns):
+            for item in candidate.get('rows', []):
+                if item.get('key') == key:
+                    return candidate, item
+        return None, None
 
     def refresh(self, key):
         """Positive-only refresh for one unit key (e.g. themoviedb:movie:1 or themoviedb:tv:2:1:3)."""
         active = self.store.get('state', 'active')
         if not active:
             raise DomainError('REPORT_REQUIRED')
-        target_group = row = None
-        for candidate in self.store.list_all('groups:' + active['generation']):
-            for item in candidate.get('rows', []):
-                if item.get('key') == key:
-                    target_group, row = candidate, item
-                    break
-            if row:
-                break
+        target_group, row = self._find_unit_group(active['generation'], key)
         if not row:
             raise DomainError('NOT_FOUND')
         target = {k: row.get(k) for k in ('media_source', 'media_type', 'media_id', 'title', 'year', 'season')}
@@ -101,7 +119,8 @@ class TargetRefresh:
             }
         inventory = build_inventory(all_fresh + all_series, complete=True,
                                     multi_episode_limit=self.multi_episode_limit,
-                                    emby_version=emby_version)
+                                    emby_version=emby_version,
+                                    strict_identity_scope=self.strict_identity_scope)
         patched = 0
         with self.store.transaction() as tx:
             current = tx.get('state', 'active')

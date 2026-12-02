@@ -401,3 +401,35 @@ test('aggregateSeasons keeps verified completion across future seasons, blocks s
     '季号与 TMDB 不符、季集编号异常、待复查确认',
   )
 })
+
+test('audit fixes: multi-polyphone cross combinations, syllable boundaries, standalone dash, and year vs ID search', () => {
+  // 1. Dual-polyphone cross combinations (传 chuan/zhuan + 乐 le/yue; 重 zhong/chong + 长 chang/zhang; 着 zhe/zhao/zhuo)
+  const pyCross = pinyinTokens('传世乐章')
+  assert.ok(pyCross.includes('chuanshiyuezhang'))
+  assert.ok(pyCross.includes('csyz'))
+  assert.ok(pinyinTokens('执着').includes('zhizhuo'))
+  assert.ok(pinyinTokens('SpiderMan平行宇宙').includes('spxyz'))
+
+  // 2. Standalone '-' and ' - ' separator must not turn into a literal required '-' token
+  assert.deepEqual(parseSearchQuery('-'), { include: [], exclude: [] })
+  assert.deepEqual(parseSearchQuery('蜘蛛侠 - 英雄无归'), { include: ['蜘蛛侠', '英雄无归'], exclude: [] })
+
+  // 3. Syllable-boundary matching & year-vs-ID isolation
+  const items = prepareCatalog([
+    season(120245, 1, { title: '长安十二时辰', original_title: 'The Longest Day', year: 2019 }),
+    season(808, 1, { title: '传世乐章', original_title: 'Symphony', year: 2024 }),
+    season(809, 1, { title: '勇敢的心', original_title: 'Braveheart', year: 1995 }),
+  ])
+
+  // 'gan' matches 勇敢的心 (yong-gan-de-xin) at syllable start, NOT 长安 (chang-an) across syllable boundary!
+  assert.deepEqual(queryCatalog(items, prefs({ searchQuery: 'gan' })).items.map(x => x.media_id), ['809'])
+  // '-gan' excludes 勇敢的心 without falsely excluding 长安十二时辰!
+  assert.deepEqual(queryCatalog(items, prefs({ searchQuery: '-gan' })).items.map(x => x.media_id).sort(), ['120245', '808'])
+  // Cross-polyphone query matches 传世乐章
+  assert.deepEqual(queryCatalog(items, prefs({ searchQuery: 'chuanshiyue' })).items.map(x => x.media_id), ['808'])
+  assert.deepEqual(queryCatalog(items, prefs({ searchQuery: 'csyz' })).items.map(x => x.media_id), ['808'])
+  // Searching year '2024' matches ONLY the 2024 item (808), NOT media_id '120245' from 2019!
+  assert.deepEqual(queryCatalog(items, prefs({ searchQuery: '2024' })).items.map(x => x.media_id), ['808'])
+  // Typing '长安 - ' keeps matching 长安十二时辰 instead of wiping results
+  assert.deepEqual(queryCatalog(items, prefs({ searchQuery: '长安 - ' })).items.map(x => x.media_id), ['120245'])
+})

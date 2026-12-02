@@ -1,9 +1,35 @@
+from datetime import datetime, timezone
 from ..domain.models import DomainError
 
 
+def _parse_iso_utc(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def advance_watermark(previous, *, start, upper=None, complete, enqueued, persisted, contract_matches):
-    if not all((complete, enqueued, persisted, contract_matches)): return previous
-    return max(previous, upper if upper is not None else start)
+    if not all((complete, enqueued, persisted, contract_matches)):
+        return previous
+    candidate = upper if upper is not None else start
+    if not previous:
+        return candidate
+    if not candidate:
+        return previous
+    prev_dt = _parse_iso_utc(previous)
+    cand_dt = _parse_iso_utc(candidate)
+    if prev_dt is not None and cand_dt is not None:
+        return candidate if cand_dt >= prev_dt else previous
+    return max(previous, candidate)
 
 
 def enqueue_dirty(tx, target, limit=10000):

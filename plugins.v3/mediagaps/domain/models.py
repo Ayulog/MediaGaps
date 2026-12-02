@@ -26,6 +26,32 @@ def supports_implicit_nonvirtual(version):
     return parsed is not None and parsed >= (4, 8)
 
 
+def extract_tmdb_ids(item):
+    """Extract normalized, non-empty TMDB provider IDs supporting both tmdb and themoviedb keys."""
+    providers = (item or {}).get('ProviderIds')
+    if not isinstance(providers, dict):
+        return []
+    values = set()
+    for k, v in providers.items():
+        if v is None:
+            continue
+        if str(k).strip().lower() in ('tmdb', 'themoviedb'):
+            text = str(v).strip()
+            if text:
+                values.add(text)
+    return sorted(values)
+
+
+def _valid_year(value):
+    if type(value) is int and 1800 <= value <= 2200:
+        return value
+    if isinstance(value, str) and len(value) >= 4 and value[:4].isdigit():
+        yr = int(value[:4])
+        if 1800 <= yr <= 2200:
+            return yr
+    return None
+
+
 def tmdb_season_numbers(title_data):
     """Return known TMDB season numbers (int >= 0) from cached title metadata, or None if unavailable."""
     if not isinstance(title_data, dict) or not isinstance(title_data.get('seasons'), list):
@@ -49,19 +75,20 @@ def is_countable_episode(item, emby_omission=False):
     return item.get('LocationType') in ('FileSystem', 'Remote', 'Offline') or implicit_nonvirtual
 
 
-def season_mismatch_diagnostics(items, title_data, emby_version=None):
+def season_mismatch_diagnostics(items, title_data, emby_version=None, extra_allowed_seasons=None):
     """Find non-virtual Emby regular seasons (>= 1) absent from TMDB title metadata."""
     tmdb_seasons = tmdb_season_numbers(title_data)
     if tmdb_seasons is None:
         return []
-    positive_tmdb = sorted(s for s in tmdb_seasons if s >= 1)
+    allowed = set(tmdb_seasons) | set(extra_allowed_seasons or ())
+    positive_tmdb = sorted(s for s in allowed if s >= 1)
     emby_omission = supports_implicit_nonvirtual(emby_version)
     diags = []
     for item in items or ():
         if not is_countable_episode(item, emby_omission):
             continue
         season = item.get('ParentIndexNumber')
-        if type(season) is int and season >= 1 and season not in tmdb_seasons and item.get('Id') is not None:
+        if type(season) is int and season >= 1 and season not in allowed and item.get('Id') is not None:
             diags.append({
                 'code': 'SEASON_NOT_IN_TMDB',
                 'item_id': str(item['Id']),
@@ -128,23 +155,37 @@ class Inventory:
     uncertain_types: set = field(default_factory=set)
     uncertain_titles: set = field(default_factory=set)
     uncertain_seasons: set = field(default_factory=set)
+    unidentified_years: dict = field(default_factory=dict)
+    hard_uncertain_types: set = field(default_factory=set)
     complete: bool = False
 
-    def uncertain(self, unit):
-        return (not self.complete or unit.title.media_type in self.uncertain_types
+    def type_uncertain_for(self, media_type, unit_year=None):
+        if media_type not in self.uncertain_types:
+            return False
+        if media_type in self.hard_uncertain_types:
+            return True
+        if unit_year is None or not self.unidentified_years:
+            return True
+        years = self.unidentified_years.get(media_type)
+        if not years or None in years:
+            return True
+        return any(abs(yr - unit_year) <= 1 for yr in years)
+
+    def uncertain(self, unit, unit_year=None):
+        return (not self.complete
+                or self.type_uncertain_for(unit.title.media_type, unit_year)
                 or unit.title.key in self.uncertain_titles
                 or (unit.title.key, unit.season) in self.uncertain_seasons)
 
 
 def title_from_provider(item):
-    providers = item.get('ProviderIds') or {}
-    values = {str(v).strip() for k, v in providers.items() if k.lower() == 'tmdb' and v is not None}
-    if len(values) != 1:
+    values = extract_tmdb_ids(item)
+    if len(values) != 1 or not re.fullmatch(r'[1-9][0-9]*', values[0]):
         raise DomainError('IDENTITY_UNVERIFIED')
-    return TitleKey('themoviedb', 'movie' if item.get('Type') == 'Movie' else 'tv', values.pop())
+    return TitleKey('themoviedb', 'movie' if item.get('Type') == 'Movie' else 'tv', values[0])
 
 
-def build_inventory(items, complete=False, multi_episode_limit=100, emby_version=None):
+def build_inventory(items, complete=False, multi_episode_limit=100, emby_version=None, strict_identity_scope=True):
     """Items are sanitized records. Series identity, never Episode provider IDs, is authoritative."""
     result = Inventory(complete=complete)
     unique = {}
@@ -165,7 +206,9 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
     series = {}
     for key, item in unique.items():
         if key in conflicts:
-            result.uncertain_types.add('movie' if item.get('Type') == 'Movie' else 'tv')
+            mtype = 'movie' if item.get('Type') == 'Movie' else 'tv'
+            result.uncertain_types.add(mtype)
+            result.hard_uncertain_types.add(mtype)
             result.diagnostics.append({'code': 'ITEM_CHANGED_DURING_SCAN', 'item_id': item['Id']})
             continue
         if item.get('Type') not in ('Movie', 'Series'):
@@ -183,7 +226,10 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
             if item['Type'] == 'Series':
                 series[key] = title
         except DomainError:
-            result.uncertain_types.add('movie' if item['Type'] == 'Movie' else 'tv')
+            mtype = 'movie' if item['Type'] == 'Movie' else 'tv'
+            if strict_identity_scope:
+                result.uncertain_types.add(mtype)
+                result.unidentified_years.setdefault(mtype, set()).add(_valid_year(item.get('ProductionYear')))
             result.diagnostics.append({'code': 'IDENTITY_UNVERIFIED', 'item_id': item['Id']})
     emby_omission = supports_implicit_nonvirtual(emby_version)
     for key, item in unique.items():
@@ -197,7 +243,9 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
         implicit_nonvirtual = (emby_omission and 'LocationType' not in item
                                and 'IsVirtualItem' not in item)
         if item.get('IsFolder') is not False or (item.get('LocationType') not in ('FileSystem', 'Remote', 'Offline') and not implicit_nonvirtual):
-            result.uncertain_types.add('movie' if kind == 'Movie' else 'tv')
+            mtype = 'movie' if kind == 'Movie' else 'tv'
+            result.uncertain_types.add(mtype)
+            result.hard_uncertain_types.add(mtype)
             result.diagnostics.append({'code': 'EXISTENCE_UNVERIFIED', 'item_id': item['Id']})
             continue
         try:
@@ -206,7 +254,11 @@ def build_inventory(items, complete=False, multi_episode_limit=100, emby_version
             else:
                 title = series.get((item['server_id'], item.get('SeriesId')))
                 if title is None:
-                    result.uncertain_types.add('tv')
+                    if strict_identity_scope:
+                        result.uncertain_types.add('tv')
+                        parent_series = unique.get((item['server_id'], item.get('SeriesId')))
+                        parent_yr = _valid_year((parent_series or {}).get('ProductionYear')) or _valid_year(item.get('ProductionYear'))
+                        result.unidentified_years.setdefault('tv', set()).add(parent_yr)
                     raise DomainError('SERIES_IDENTITY_UNVERIFIED')
                 if title.key in result.titles and item.get('library_ids'):
                     result.titles[title.key]['library_ids'] = sorted(

@@ -6,6 +6,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import json
 from ..domain.models import DomainError
 
+_DELETED = object()
+_DROP_NS = object()
+
 
 class Store:
     """Transactional namespace store on the host-provided, isolated plugin engine.
@@ -78,27 +81,51 @@ class Store:
         except Exception:
             pass
 
+    def _load_cached_ns_locked(self, ns):
+        bucket = self._ns_cache.get(ns)
+        if bucket is None:
+            t = self.records
+            with self.engine.connect() as conn:
+                rows = conn.execute(
+                    select(t.c.key, t.c.data).where(t.c.namespace == ns).order_by(t.c.key)
+                ).all()
+            bucket = {row[0]: json.loads(row[1]) for row in rows}
+            self._ns_cache[ns] = bucket
+        return bucket
+
+    def _apply_staged_cache(self, staged):
+        for ns, ops in staged.items():
+            if ns not in self.CACHED_NS:
+                self._ns_cache.pop(ns, None)
+                continue
+            if ops.get('drop'):
+                self._ns_cache.pop(ns, None)
+                if not ops.get('changes'):
+                    continue
+            bucket = self._ns_cache.get(ns)
+            if bucket is None:
+                continue
+            for key, val in ops.get('changes', {}).items():
+                if val is _DELETED:
+                    bucket.pop(key, None)
+                else:
+                    bucket[key] = copy.deepcopy(val)
+
     def has_active_task(self, states=('QUEUED', 'RUNNING')):
         """Check whether any task matches the target states without deep-copying records."""
         with self.lock:
-            bucket = self._ns_cache.get('tasks')
-            if bucket is None:
-                t = self.records
-                with self.engine.connect() as conn:
-                    rows = conn.execute(
-                        select(t.c.key, t.c.data).where(t.c.namespace == 'tasks').order_by(t.c.key)
-                    ).all()
-                bucket = {row[0]: json.loads(row[1]) for row in rows}
-                self._ns_cache['tasks'] = bucket
+            bucket = self._load_cached_ns_locked('tasks')
             return any(task.get('state') in states for task in bucket.values())
 
     @contextmanager
     def transaction(self):
         with self.lock:
+            staged = {}
             try:
                 with self.engine.begin() as conn:
                     conn.execute(update(self.guard).where(self.guard.c.id == 1).values(epoch=self.guard.c.epoch + 1))
-                    yield Transaction(self, conn)
+                    yield Transaction(self, conn, staged)
+                self._apply_staged_cache(staged)
             except Exception:
                 self._ns_cache.clear()
                 raise
@@ -106,10 +133,9 @@ class Store:
     def get(self, ns, key, default=None):
         if ns in self.CACHED_NS:
             with self.lock:
-                bucket = self._ns_cache.get(ns)
-                if bucket is not None:
-                    val = bucket.get(str(key))
-                    return copy.deepcopy(val) if val is not None else copy.deepcopy(default)
+                bucket = self._load_cached_ns_locked(ns)
+                val = bucket.get(str(key))
+                return copy.deepcopy(val) if val is not None else copy.deepcopy(default)
         with self.engine.connect() as conn:
             return Transaction(self, conn).get(ns, key, default)
 
@@ -121,14 +147,7 @@ class Store:
         """Read every record in a namespace; never truncate recovery/scheduling."""
         if ns in self.CACHED_NS:
             with self.lock:
-                bucket = self._ns_cache.get(ns)
-                if bucket is not None:
-                    return [copy.deepcopy(bucket[k]) for k in sorted(bucket)]
-                t = self.records
-                with self.engine.connect() as conn:
-                    rows = conn.execute(select(t.c.key, t.c.data).where(t.c.namespace == ns).order_by(t.c.key)).all()
-                bucket = {row[0]: json.loads(row[1]) for row in rows}
-                self._ns_cache[ns] = bucket
+                bucket = self._load_cached_ns_locked(ns)
                 return [copy.deepcopy(bucket[k]) for k in sorted(bucket)]
         rows, offset = [], 0
         while True:
@@ -185,7 +204,26 @@ class Store:
 
 
 class Transaction:
-    def __init__(self, store, conn): self.store, self.conn = store, conn
+    def __init__(self, store, conn, staged=None):
+        self.store, self.conn, self._staged = store, conn, staged
+
+    def _stage_put(self, ns, key, value):
+        if self._staged is None or ns not in self.store.CACHED_NS:
+            return
+        entry = self._staged.setdefault(ns, {'drop': False, 'changes': {}})
+        entry['changes'][str(key)] = copy.deepcopy(value)
+
+    def _stage_remove(self, ns, key):
+        if self._staged is None or ns not in self.store.CACHED_NS:
+            return
+        entry = self._staged.setdefault(ns, {'drop': False, 'changes': {}})
+        entry['changes'][str(key)] = _DELETED
+
+    def _stage_drop(self, ns):
+        if self._staged is None:
+            self.store._ns_cache.pop(ns, None)
+            return
+        self._staged[ns] = {'drop': True, 'changes': {}}
 
     def get(self, ns, key, default=None):
         t = self.store.records
@@ -218,7 +256,7 @@ class Transaction:
         return [row[0] for row in self.conn.execute(select(t.c.key).where(t.c.namespace == ns).order_by(t.c.key))]
 
     def delete_namespace(self, ns):
-        self.store._ns_cache.pop(ns, None)
+        self._stage_drop(ns)
         t = self.store.records
         return int(self.conn.execute(delete(t).where(t.c.namespace == ns)).rowcount)
 
@@ -246,9 +284,7 @@ class Transaction:
             changed = self.conn.execute(update(t).where(t.c.namespace == ns, t.c.key == key).values(data=data, revision=t.c.revision+1))
             if not changed.rowcount:
                 self.conn.execute(insert(t).values(namespace=ns, key=key, revision=1, data=data))
-        bucket = self.store._ns_cache.get(ns)
-        if bucket is not None:
-            bucket[key] = copy.deepcopy(value)
+        self._stage_put(ns, key, value)
 
     def put_many(self, ns, mapping):
         """Batch upsert records in chunks of 500 to minimize roundtrips."""
@@ -279,17 +315,15 @@ class Transaction:
                     set_={'data': stmt.excluded.data, 'revision': t.c.revision + 1},
                 )
                 self.conn.execute(stmt)
-            bucket = self.store._ns_cache.get(ns)
-            if bucket is not None:
-                for k, v in items:
-                    bucket[k] = copy.deepcopy(v)
+            for k, v in items:
+                self._stage_put(ns, k, v)
         else:
             for k, v in items:
                 self.put(ns, k, v)
 
     def copy_namespace(self, src_ns, dst_ns):
         """Copy all records from src_ns to dst_ns inside SQL without JSON round-trips."""
-        self.store._ns_cache.pop(dst_ns, None)
+        self._stage_drop(dst_ns)
         t = self.store.records
         self.conn.execute(delete(t).where(t.c.namespace == dst_ns))
         stmt = t.insert().from_select(
@@ -302,12 +336,10 @@ class Transaction:
     def remove(self, ns, key):
         t = self.store.records
         self.conn.execute(delete(t).where(t.c.namespace == ns, t.c.key == str(key)))
-        bucket = self.store._ns_cache.get(ns)
-        if bucket is not None:
-            bucket.pop(str(key), None)
+        self._stage_remove(ns, key)
 
     def clear_namespace(self, ns):
         if not ns.startswith(('cache:', 'staging:')):
             raise DomainError('PROTECTED_DATA')
-        self.store._ns_cache.pop(ns, None)
+        self._stage_drop(ns)
         self.conn.execute(delete(self.store.records).where(self.store.records.c.namespace == ns))

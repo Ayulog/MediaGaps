@@ -4,6 +4,7 @@ from .domain.models import DomainError
 DEFAULTS = {
     'enabled': False, 'subscription_enabled': True, 'include_specials': False,
     'emby_server': '', 'excluded_libraries': [], 'notify_new_gaps': False,
+    'strict_identity_scope': True, 'use_episode_groups': True,
     'timezone': 'Asia/Shanghai', 'movie_buffer_days': 1, 'tv_buffer_days': 1,
     'emby_page_size': 200, 'emby_rpm': 60, 'tmdb_rpm': 30, 'tmdb_concurrency': 2,
     'poll_minutes': 15, 'poll_overlap_minutes': 5, 'reconcile_cycle_days': 7,
@@ -17,7 +18,11 @@ DEFAULTS = {
 # Settings retired in 0.5.0; tolerated on upgrade so saved 0.4.x configs load cleanly.
 LEGACY_IGNORED_KEYS = frozenset(('plan_ttl_seconds', 'recheck_evidence_minutes'))
 
-BOOL_KEYS = ('enabled', 'subscription_enabled', 'include_specials', 'poll_incremental', 'notify_new_gaps')
+BOOL_KEYS = (
+    'enabled', 'subscription_enabled', 'include_specials',
+    'poll_incremental', 'notify_new_gaps',
+    'strict_identity_scope', 'use_episode_groups',
+)
 LIMITS = {
     'movie_buffer_days': (0, 30), 'tv_buffer_days': (0, 30),
     'emby_page_size': (100, 500), 'emby_rpm': (1, 60),

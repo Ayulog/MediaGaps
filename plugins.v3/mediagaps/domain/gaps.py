@@ -1,34 +1,47 @@
-from .models import Unit, eligibility
+from .models import Unit, eligibility, _valid_year
 
 
-def report_units(expected, inventory, today, buffer_days=1, metadata_complete=True, verified_absent=(), ignored=(), covered=(), season_mismatch_titles=()):
-    """Negative evidence requires coverage AND target recheck, even after a stable-looking offset scan."""
+def _candidate_year(unit, info):
+    if unit.title.media_type == 'tv':
+        return _valid_year(info.get('series_year')) or _valid_year(info.get('year')) or _valid_year(info.get('date'))
+    return _valid_year(info.get('year')) or _valid_year(info.get('date'))
+
+
+def report_units(expected, inventory, today, buffer_days=1, metadata_complete=True, verified_absent=(),
+                 ignored=(), covered=(), season_mismatch_titles=(), allow_extra_episodes=False):
+    """Negative evidence requires coverage AND target recheck, without mutating the input Inventory."""
     expected = {unit: info for unit, info in expected}
     absent, ignored, covered = set(verified_absent), set(ignored), set(covered)
     prior_uncertain_titles = set(inventory.uncertain_titles)
     mismatch_titles = set(season_mismatch_titles or ())
-    if mismatch_titles:
-        inventory.uncertain_titles.update(mismatch_titles)
+    effective_uncertain_titles = prior_uncertain_titles | mismatch_titles
+    effective_uncertain_seasons = set(inventory.uncertain_seasons)
     expected_tv_seasons = {(u.title, u.season) for u in expected if u.title.media_type == 'tv'}
-    # Out-of-range episodes taint their whole season; do not silently ignore them.
-    for unit in inventory.evidence:
-        if unit.title.media_type == 'tv' and unit not in expected:
-            if (unit.title, unit.season) in expected_tv_seasons:
-                inventory.uncertain_seasons.add((unit.title.key, unit.season))
+    # Out-of-range episodes taint their season in local calculation unless explicitly allowed.
+    if not allow_extra_episodes:
+        for unit in inventory.evidence:
+            if unit.title.media_type == 'tv' and unit not in expected:
+                if (unit.title, unit.season) in expected_tv_seasons:
+                    effective_uncertain_seasons.add((unit.title.key, unit.season))
     rows = []
     for unit, info in sorted(expected.items()):
         qual = eligibility(info.get('date'), today, buffer_days)
         refs = inventory.evidence.get(unit, [])
-        uncertain = inventory.uncertain(unit) or not metadata_complete or unit.key not in absent
+        unit_year = _candidate_year(unit, info)
+        type_uncertain = inventory.type_uncertain_for(unit.title.media_type, unit_year)
+        inv_uncertain = (not inventory.complete or type_uncertain
+                         or unit.title.key in effective_uncertain_titles
+                         or (unit.title.key, unit.season) in effective_uncertain_seasons)
+        uncertain = inv_uncertain or not metadata_complete or unit.key not in absent
         state = 'owned' if refs else ('unverified' if uncertain or qual != 'eligible' else 'missing')
         reasons = []
         if state == 'unverified':
             if qual != 'eligible': reasons.append('FUTURE_DATE' if qual=='future' else 'DATE_UNKNOWN')
             if not metadata_complete: reasons.append('METADATA_INCOMPLETE')
             if not inventory.complete: reasons.append('COVERAGE_INCOMPLETE')
-            if unit.title.media_type in inventory.uncertain_types: reasons.append('IDENTITY_SCOPE_UNVERIFIED')
+            if type_uncertain: reasons.append('IDENTITY_SCOPE_UNVERIFIED')
             if unit.title.key in mismatch_titles: reasons.append('SEASON_NOT_IN_TMDB')
-            if unit.title.key in prior_uncertain_titles or (unit.title.key, unit.season) in inventory.uncertain_seasons:
+            if unit.title.key in prior_uncertain_titles or (unit.title.key, unit.season) in effective_uncertain_seasons:
                 reasons.append('NUMBERING_SUSPECT')
             if unit.key not in absent: reasons.append('TARGET_RECHECK_REQUIRED')
         rows.append({'key': unit.key, 'media_source': unit.title.media_source,

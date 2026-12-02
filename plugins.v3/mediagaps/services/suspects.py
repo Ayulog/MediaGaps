@@ -6,7 +6,7 @@ Emby, without MediaGaps writing to Emby or guessing identities from names.
 No media path, stream URL or credential is read or returned here.
 """
 from collections import Counter, OrderedDict
-from ..domain.models import season_mismatch_diagnostics
+from ..domain.models import season_mismatch_diagnostics, extract_tmdb_ids
 
 IDENTITY_CODES = {'IDENTITY_UNVERIFIED', 'SERIES_IDENTITY_UNVERIFIED'}
 NUMBERING_CODES = {'NUMBERING_SUSPECT', 'SEASON_NOT_IN_TMDB'}
@@ -19,10 +19,7 @@ CODE_LABELS = {
 
 
 def _tmdb_values(item):
-    providers = (item or {}).get('ProviderIds') or {}
-    values = {str(v).strip() for k, v in providers.items()
-              if str(k).lower() == 'tmdb' and v is not None and str(v).strip()}
-    return sorted(values)
+    return extract_tmdb_ids(item)
 
 
 def _item_view(item_id, code, item, libraries):
@@ -122,7 +119,20 @@ def build_suspects(store):
                 continue
             cache_rec = store.get('cache:metadata', 'title:' + tkey)
             title_data = (cache_rec or {}).get('value') if isinstance(cache_rec, dict) else None
-            for diag in season_mismatch_diagnostics(items, title_data, server_version):
+            media_id = tkey.split(':')[-1]
+            extra_seasons = set()
+            for _, grp in store.records_with_prefixes('groups:' + generation, (f'tv:{media_id}:',)):
+                if isinstance(grp, dict) and grp.get('episode_group'):
+                    if type(grp.get('season')) is int and grp['season'] >= 1:
+                        extra_seasons.add(grp['season'])
+                    eg_id = str(grp['episode_group'].get('id') or '')
+                    if eg_id:
+                        eg_rec = store.get('cache:metadata', f'episode_groups:{media_id}')
+                        eg_list = (eg_rec or {}).get('value') if isinstance(eg_rec, dict) else None
+                        for eg in (eg_list or ()):
+                            if isinstance(eg, dict) and str(eg.get('id')) == eg_id:
+                                extra_seasons.update(int(k) for k in (eg.get('seasons') or {}).keys())
+            for diag in season_mismatch_diagnostics(items, title_data, server_version, extra_allowed_seasons=extra_seasons or None):
                 iid = diag['item_id']
                 cache.setdefault(iid, diag['_item'])
                 if iid not in existing_mismatch_ids:

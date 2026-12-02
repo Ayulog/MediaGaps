@@ -38,6 +38,7 @@ export async function writeCatalogPreview(scope: string | null, catalog: Catalog
     const record = {
       version: 1, savedAt: Date.now(),
       catalog: { generation: catalog.generation, report, summary: catalog.summary,
+        libraries: Array.isArray(catalog.libraries) ? catalog.libraries : [],
         coverage: catalog.coverage, items, preview_total: (catalog.items || []).length },
     }
     let bytes = new Blob([JSON.stringify(record)]).size

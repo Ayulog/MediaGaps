@@ -50,7 +50,7 @@ def subscription_index(rows):
     return index
 
 
-def _episode_covered(episode, subscription):
+def _episode_covered(episode, subscription, expected_group=None):
     # MoviePilot 3.2.6 SubscriptionLibraryMixin._target_episodes uses
     # range(start_episode or 1, total_episode + 1); total is the endpoint,
     # not a count to add to the start. Unknown total has no proven range.
@@ -58,12 +58,14 @@ def _episode_covered(episode, subscription):
     start = _int(subscription.get('start_episode')) or 1
     total = _int(subscription.get('total_episode')) or 0
     group = subscription.get('episode_group')
-    if episode is None or group not in (None, '', 0, '0'):
+    sub_group = '' if group in (None, '', 0, '0') else str(group).strip()
+    exp_group = '' if expected_group in (None, '', 0, '0') else str(expected_group).strip()
+    if episode is None or sub_group != exp_group:
         return False
     return total >= start and start <= episode <= total
 
 
-def covers_row(row, subscription):
+def covers_row(row, subscription, expected_group=None):
     if not active(subscription):
         return False, 'PAUSED_OR_UNKNOWN_STATE'
     if normal_source(subscription.get('media_source')) != normal_source(row.get('media_source')):
@@ -76,7 +78,7 @@ def covers_row(row, subscription):
         return False, 'TYPE_MISMATCH'
     if _int(subscription.get('season')) != _int(row.get('season')):
         return False, 'SEASON_MISMATCH'
-    if not _episode_covered(row.get('episode'), subscription):
+    if not _episode_covered(row.get('episode'), subscription, expected_group=expected_group):
         return False, 'EPISODE_RANGE_NOT_VERIFIED'
     return True, 'ACTIVE_EPISODE_RANGE'
 
@@ -179,6 +181,7 @@ class SubscriptionCoverage:
 
     def invalidate(self):
         self._at = 0.0
+        self._last_attempt = 0.0
         self._refresh_requested = True
         if self.store and self.is_current():
             with self.store.transaction() as tx:
@@ -236,6 +239,7 @@ class SubscriptionCoverage:
     def overlay(self, groups, ttl=60):
         self._load(ttl)
         for group in groups:
+            eg_id = (group.get('episode_group') or {}).get('id') if isinstance(group.get('episode_group'), dict) else None
             for row in group.get('rows', []):
                 if row.get('inventory_state') != 'missing':
                     row['covered'] = False
@@ -243,7 +247,7 @@ class SubscriptionCoverage:
                     continue
                 covered, reason = False, 'NO_MATCHING_SUBSCRIPTION'
                 for sub in self._index.get(subscription_key(row), []):
-                    hit, why = covers_row(row, sub)
+                    hit, why = covers_row(row, sub, expected_group=eg_id)
                     if hit:
                         covered, reason = True, why
                         break

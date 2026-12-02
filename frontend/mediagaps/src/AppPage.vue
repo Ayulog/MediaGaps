@@ -765,6 +765,8 @@ async function loadSettings() {
     emby_server: '',
     excluded_libraries: [],
     notify_new_gaps: false,
+    strict_identity_scope: true,
+    use_episode_groups: true,
     ...(result?.config || {}),
   }
   settingsRevision.value = result?.revision || ''
@@ -941,7 +943,7 @@ onUnmounted(() => {
     <header class="mg-header">
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.5.2</small></h1>
+        <h1>MediaGaps <small>0.5.3</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">

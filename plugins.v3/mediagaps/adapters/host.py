@@ -234,7 +234,7 @@ class EmbyReadAdapter:
     def page(self, server_id, library_id, offset, count=200, scoped=False):
         params = {'ParentId': library_id, 'Recursive': 'true',
             'IncludeItemTypes': 'Movie,Series,Episode', 'Fields': 'ProviderIds',
-            'StartIndex': offset, 'Limit': count, 'SortBy': 'SortName', 'SortOrder': 'Ascending',
+            'StartIndex': offset, 'Limit': count, 'SortBy': 'SortName,Id', 'SortOrder': 'Ascending',
             'EnableTotalRecordCount': 'true', 'EnableImages': 'false', 'EnableUserData': 'false',
             'GroupItemsIntoCollections': 'false'}
         data = self._get('Items', params)
@@ -245,7 +245,7 @@ class EmbyReadAdapter:
             raise DomainError('POLL_WATERMARK_REQUIRED')
         params = {'ParentId': library_id, 'Recursive': 'true',
             'IncludeItemTypes': 'Movie,Series,Episode', 'Fields': 'ProviderIds',
-            'StartIndex': offset, 'Limit': count, 'SortBy': 'DateLastSaved', 'SortOrder': 'Ascending',
+            'StartIndex': offset, 'Limit': count, 'SortBy': 'DateLastSaved,Id', 'SortOrder': 'Ascending',
             'MinDateLastSaved': since, 'EnableTotalRecordCount': 'true',
             'EnableImages': 'false', 'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false'}
         data = self._get('Items', params)
@@ -312,7 +312,7 @@ class EmbyReadAdapter:
         if not excluded:
             items = self._paged_items(server_id, params, page_size=500, max_pages=10, expect_tmdb=media_id)
             return [it for it in items if self._matches_tmdb(it, media_id)]
-        allowed_types = ('movies', 'mixed') if item_type == 'Movie' else ('tvshows', 'mixed')
+        allowed_types = (None, '', 'movies', 'mixed') if item_type == 'Movie' else (None, '', 'tvshows', 'mixed')
         by_id = {}
         for lib in self.libraries():
             if lib.get('type') not in allowed_types:
@@ -337,6 +337,18 @@ class EmbyReadAdapter:
                 by_id[iid] = item
         return [it for it in by_id.values() if self._matches_tmdb(it, media_id)]
 
+    def items_by_ids(self, server_id, item_ids, library_id=None):
+        """Read specific Emby items by ID using the whitelisted Items endpoint."""
+        clean_ids = [str(i).strip() for i in (item_ids or ()) if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', str(i or '').strip())]
+        if not clean_ids:
+            return []
+        params = {
+            'Ids': ','.join(clean_ids[:50]), 'Fields': 'ProviderIds',
+            'EnableImages': 'false', 'EnableUserData': 'false', 'GroupItemsIntoCollections': 'false',
+        }
+        data = self._get('Items', params)
+        return self._sanitize(data, server_id, library_id)
+
     def target_items(self, server_id, target, series_ids=()):
         """Fresh read for one target; positive evidence only, never absence proof."""
         media_type = target.get('media_type')
@@ -354,7 +366,11 @@ class EmbyReadAdapter:
         except DomainError:
             if not known_series:
                 raise
-            found_series = []
+            try:
+                found_series = [it for it in self.items_by_ids(server_id, known_series)
+                                if it.get('Type') == 'Series']
+            except DomainError:
+                found_series = []
         found_ids = {str(row['Id']) for row in found_series if row.get('Id')}
         resolved_series = sorted(set(known_series) | found_ids)
         if not resolved_series:
@@ -392,6 +408,22 @@ class MetadataReadAdapter:
     def __init__(self):
         from app.chain.tmdb import TmdbChain
         self.chain = TmdbChain()
+        self._episode_group_stubs = {}
+
+    @staticmethod
+    def _normalize_group_stubs(raw_eg):
+        items = raw_eg.get('results') if isinstance(raw_eg, dict) else raw_eg
+        if not isinstance(items, list):
+            return []
+        stubs = []
+        for grp in items:
+            gid = grp.get('id') if isinstance(grp, dict) else getattr(grp, 'id', None)
+            if not gid:
+                continue
+            name = grp.get('name') if isinstance(grp, dict) else getattr(grp, 'name', '')
+            gtype = grp.get('type') if isinstance(grp, dict) else getattr(grp, 'type', None)
+            stubs.append({'id': str(gid), 'name': str(name or ''), 'type': gtype})
+        return stubs
 
     def convert_identity(self, source, media_id, media_type):
         """Use the host's audited identity projection; never guess by title."""
@@ -418,7 +450,115 @@ class MetadataReadAdapter:
         fields = ('id', 'title', 'name', 'original_title', 'original_name', 'release_date',
                   'first_air_date', 'poster_path', 'belongs_to_collection', 'seasons',
                   'episodes', 'vote_average', 'vote_count')
-        return {k: raw[k] for k in fields if k in raw}
+        out = {k: raw[k] for k in fields if k in raw}
+        if media_type == 'tv' and season is None and 'episode_groups' in raw:
+            stubs = self._normalize_group_stubs(raw.get('episode_groups'))
+            self._episode_group_stubs[str(media_id)] = stubs
+            if stubs:
+                out['episode_groups'] = stubs
+        return out
+
+    def episode_groups(self, media_id):
+        """Read TMDB TV episode groups via TmdbChain (tmdb_group_seasons + tmdb_episodes or direct groups)."""
+        groups_fn = getattr(self.chain, 'tmdb_episode_groups', None) or getattr(self.chain, 'episode_groups', None)
+        if callable(groups_fn):
+            raw_groups = groups_fn(int(media_id))
+            if not isinstance(raw_groups, list):
+                return []
+            normalized = []
+            for grp in raw_groups:
+                if not isinstance(grp, dict) or not grp.get('id'):
+                    continue
+                groups_list = grp.get('groups')
+                if not isinstance(groups_list, list):
+                    detail_fn = getattr(self.chain, 'tmdb_episode_group_detail', None) or getattr(self.chain, 'episode_group_detail', None)
+                    if callable(detail_fn):
+                        detail = detail_fn(str(grp['id']))
+                        if isinstance(detail, dict):
+                            groups_list = detail.get('groups')
+                if not isinstance(groups_list, list):
+                    continue
+                seasons_map = {}
+                for order_idx, bucket in enumerate(groups_list, start=1):
+                    if not isinstance(bucket, dict):
+                        continue
+                    s_num = bucket.get('order')
+                    if type(s_num) is not int or s_num < 1:
+                        s_num = order_idx
+                    eps = []
+                    for ep_idx, ep in enumerate(bucket.get('episodes') or (), start=1):
+                        if not isinstance(ep, dict):
+                            continue
+                        ep_no = ep.get('order')
+                        if type(ep_no) is int and ep_no >= 0:
+                            ep_num = ep_no + 1 if any(e.get('order') == 0 for e in (bucket.get('episodes') or ()) if isinstance(e, dict)) else ep_no
+                        else:
+                            ep_num = ep.get('episode_number') if type(ep.get('episode_number')) is int and ep.get('episode_number') >= 1 else ep_idx
+                        eps.append({
+                            'episode_number': ep_num,
+                            'name': ep.get('name') or '',
+                            'air_date': ep.get('air_date'),
+                        })
+                    if eps:
+                        seasons_map[s_num] = eps
+                if seasons_map:
+                    normalized.append({
+                        'id': str(grp['id']),
+                        'name': str(grp.get('name') or ''),
+                        'type': grp.get('type'),
+                        'seasons': seasons_map,
+                    })
+            return normalized
+
+        # Native MoviePilot V3 TmdbChain contract: tmdb_info['episode_groups'] + tmdb_group_seasons + tmdb_episodes
+        group_seasons_fn = getattr(self.chain, 'tmdb_group_seasons', None)
+        episodes_fn = getattr(self.chain, 'tmdb_episodes', None)
+        if not callable(group_seasons_fn) or not callable(episodes_fn):
+            return []
+        mid_str = str(media_id)
+        stubs = self._episode_group_stubs.get(mid_str)
+        if stubs is None:
+            from app.schemas.types import MediaType
+            raw_info = self.chain.tmdb_info(tmdbid=int(media_id), mtype=MediaType.TV, season=None)
+            stubs = self._normalize_group_stubs((raw_info or {}).get('episode_groups')) if isinstance(raw_info, dict) else []
+            self._episode_group_stubs[mid_str] = stubs
+        if not stubs:
+            return []
+        normalized = []
+        for stub in stubs[:20]:
+            gid = stub['id']
+            raw_seasons = group_seasons_fn(group_id=gid) or []
+            if not raw_seasons or len(raw_seasons) > 30:
+                continue
+            seasons_map = {}
+            for s_idx, sea in enumerate(raw_seasons, start=1):
+                s_num = sea.get('season_number') if isinstance(sea, dict) else getattr(sea, 'season_number', None)
+                ep_count = sea.get('episode_count') if isinstance(sea, dict) else getattr(sea, 'episode_count', None)
+                if type(s_num) is not int or s_num < 1:
+                    s_num = s_idx
+                if ep_count is not None and ep_count <= 0:
+                    continue
+                raw_eps = episodes_fn(tmdbid=int(media_id), season=s_num, episode_group=gid) or []
+                eps = []
+                for ep_idx, ep in enumerate(raw_eps, start=1):
+                    ep_no = ep.get('episode_number') if isinstance(ep, dict) else getattr(ep, 'episode_number', None)
+                    ep_name = ep.get('name') if isinstance(ep, dict) else getattr(ep, 'name', '')
+                    ep_air = ep.get('air_date') if isinstance(ep, dict) else getattr(ep, 'air_date', None)
+                    eps.append({
+                        'episode_number': ep_no if type(ep_no) is int and ep_no >= 1 else ep_idx,
+                        'name': str(ep_name or ''),
+                        'air_date': ep_air,
+                    })
+                if eps:
+                    seasons_map[s_num] = eps
+            if seasons_map:
+                normalized.append({
+                    'id': gid,
+                    'name': stub['name'],
+                    'type': stub.get('type'),
+                    'seasons': seasons_map,
+                })
+        return normalized
 
     def collection(self, collection_id):
         rows = self.chain.tmdb_collection(int(collection_id))
@@ -486,7 +626,7 @@ class SubscriptionReadAdapter:
 
 class SubscriptionCreateAdapter:
     """No update/delete/search/download interface exists on this adapter."""
-    ALLOWED = {'title', 'year', 'media_source', 'media_id', 'season', 'best_version', 'best_version_full'}
+    ALLOWED = {'title', 'year', 'media_source', 'media_id', 'season', 'episode_group', 'best_version', 'best_version_full'}
 
     def create_quick(self, options, media_type, username):
         if set(options) - self.ALLOWED or options.get('best_version') not in (0, 1) or options.get('best_version_full') not in (0, 1):
