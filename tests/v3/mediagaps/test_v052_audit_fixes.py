@@ -314,9 +314,29 @@ class AuditFixesV052Tests(unittest.TestCase):
         self.assertEqual(res['patched'], 1)
 
     def test_mp_native_tmdb_chain_episode_groups_and_recheck_suspects_coverage_lifecycle(self):
+        import sys
+        import types
+        from unittest.mock import patch
         from mediagaps.adapters.host import MetadataReadAdapter
         from types import SimpleNamespace
 
+        # Stub app.schemas.types when running in offline CI without MoviePilot host runtime installed
+        app_mod = types.ModuleType('app')
+        app_mod.__path__ = []
+        schemas_mod = types.ModuleType('app.schemas')
+        schemas_mod.__path__ = []
+        types_mod = types.ModuleType('app.schemas.types')
+        types_mod.MediaType = SimpleNamespace(MOVIE='movie', TV='tv')
+        schemas_mod.types = types_mod
+        app_mod.schemas = schemas_mod
+        host_stubs = {}
+        if 'app.schemas.types' not in sys.modules:
+            host_stubs = {'app': app_mod, 'app.schemas': schemas_mod, 'app.schemas.types': types_mod}
+
+        with patch.dict(sys.modules, host_stubs):
+            self._run_mp_native_tmdb_chain_episode_groups_lifecycle(MetadataReadAdapter, SimpleNamespace)
+
+    def _run_mp_native_tmdb_chain_episode_groups_lifecycle(self, MetadataReadAdapter, SimpleNamespace):
         # 1. Verify real MoviePilot V3 TmdbChain contract (tmdb_info['episode_groups'] + tmdb_group_seasons + tmdb_episodes)
         adapter = MetadataReadAdapter.__new__(MetadataReadAdapter)
         adapter._episode_group_stubs = {}

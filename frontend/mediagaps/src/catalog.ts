@@ -21,6 +21,7 @@ export interface CatalogPreferences {
   completionMax: number | null
   missingMin: number | null
   groupTvSeasons: boolean
+  includeUpcoming: boolean
   sortBy: string
   sortDirection: 'asc' | 'desc'
   viewMode: 'grid' | 'list'
@@ -36,6 +37,7 @@ export const DEFAULT_PREFERENCES: CatalogPreferences = {
   searchQuery: '', statusFilter: 'actionable', typeFilter: 'all', libraryFilter: 'all', gapFilter: 'all',
   subscriptionFilter: 'all', seasonGapFilter: 'all', yearMin: null, yearMax: null,
   completionMin: null, completionMax: null, missingMin: null, groupTvSeasons: true,
+  includeUpcoming: false,
   sortBy: 'missing', sortDirection: 'desc', viewMode: 'grid',
 }
 
@@ -51,13 +53,16 @@ export function numberOrNull(value: unknown, min = 0, max = Number.MAX_SAFE_INTE
 export function normalizePreferences(value: unknown): CatalogPreferences {
   const v = value && typeof value === 'object' ? value as Record<string, unknown> : {}
   const lib = typeof v.libraryFilter === 'string' ? v.libraryFilter.trim().slice(0, 128) : ''
+  const includeUpcoming = v.includeUpcoming === true
+  let statusFilter = enumValue(v.statusFilter, ['actionable', 'all_gaps', 'covered', 'unverified', 'future', 'owned', 'all'], 'actionable')
+  if (!includeUpcoming && statusFilter === 'future') statusFilter = 'actionable'
   return {
     ratingMin: numberOrNull(v.ratingMin, 0, 10), votesMin: numberOrNull(v.votesMin, 0),
     unratedOnly: v.unratedOnly === true,
     secondarySort: enumValue(v.secondarySort, ['rating', 'year', 'title'], ''),
     secondaryDirection: v.secondaryDirection === 'asc' ? 'asc' : 'desc',
     searchQuery: typeof v.searchQuery === 'string' ? v.searchQuery.slice(0, 200) : '',
-    statusFilter: enumValue(v.statusFilter, ['actionable', 'all_gaps', 'covered', 'unverified', 'future', 'owned', 'all'], 'actionable'),
+    statusFilter,
     typeFilter: enumValue(v.typeFilter, ['all', 'movie', 'collection', 'tv'], 'all'),
     libraryFilter: lib || 'all',
     gapFilter: enumValue(v.gapFilter, ['all', 'confirmed', 'unverified', 'verified'], 'all'),
@@ -67,6 +72,7 @@ export function normalizePreferences(value: unknown): CatalogPreferences {
     completionMin: numberOrNull(v.completionMin, 0, 100), completionMax: numberOrNull(v.completionMax, 0, 100),
     missingMin: numberOrNull(v.missingMin, 0, 1000000),
     groupTvSeasons: typeof v.groupTvSeasons === 'boolean' ? v.groupTvSeasons : true,
+    includeUpcoming,
     sortBy: enumValue(v.sortBy, ['missing', 'gaps', 'unverified', 'completion', 'rating', 'year', 'title'], 'missing'),
     sortDirection: enumValue(v.sortDirection, ['asc', 'desc'], 'desc') as 'asc' | 'desc',
     viewMode: enumValue(v.viewMode, ['grid', 'list'], 'grid') as 'grid' | 'list',
@@ -167,14 +173,21 @@ export function singleMovieCard(movie: CatalogItem): CatalogItem {
   return { ...movie, media_type: 'movie', isMovieUnit: true, movies: [movie], actionable_targets: [target] }
 }
 
-export function collectTargets(cards: CatalogItem[], upgrade = false): CatalogItem[] {
+export function effectiveActionableTargets(item: CatalogItem, includeUpcoming = false): CatalogItem[] {
+  if (!includeUpcoming) return item.actionable_targets || []
+  const extra = item.future_actionable_targets || []
+  if (!extra.length) return item.actionable_targets || []
+  return uniqueTargets([...(item.actionable_targets || []), ...extra])
+}
+
+export function collectTargets(cards: CatalogItem[], upgrade = false, includeUpcoming = false): CatalogItem[] {
   const targets: CatalogItem[] = []
   for (const card of cards) {
     if (card.isTvGroup) {
-      targets.push(...collectTargets(card.seasons || [], upgrade))
+      targets.push(...collectTargets(card.seasons || [], upgrade, includeUpcoming))
     } else if (!upgrade) {
       // A card without actionable targets is never silently expanded into a whole season.
-      targets.push(...(card.actionable_targets || []))
+      targets.push(...effectiveActionableTargets(card, includeUpcoming))
     } else if (card.media_type === 'tv') {
       if ((card.summary?.owned || 0) > 0) targets.push(targetFromItem(card))
     } else {
@@ -186,8 +199,8 @@ export function collectTargets(cards: CatalogItem[], upgrade = false): CatalogIt
   return uniqueTargets(targets)
 }
 
-export function gapCount(item: CatalogItem) {
-  return (item.summary?.missing || 0) + (item.summary?.unverified || 0)
+export function gapCount(item: CatalogItem, includeUpcoming = false) {
+  return (item.summary?.missing || 0) + (item.summary?.unverified || 0) + (includeUpcoming ? (item.summary?.future || 0) : 0)
 }
 
 export function subscriptionState(item: CatalogItem): 'none' | 'partial' | 'full' {
@@ -220,7 +233,7 @@ function uniqueSubscriptions(rows: CatalogItem[]): CatalogItem[] {
   return out
 }
 
-function aggregateSeasons(seasons: CatalogItem[]): CatalogItem {
+function aggregateSeasons(seasons: CatalogItem[], includeUpcoming = false): CatalogItem {
   const ordered = [...seasons].sort((a, b) => Number(a.season) - Number(b.season))
   const first = ordered[0]
   const sum: CatalogItem = { expected: 0, owned: 0, missing: 0, unverified: 0, actionable: 0, covered: 0, future: 0, unknown_date: 0 }
@@ -231,12 +244,17 @@ function aggregateSeasons(seasons: CatalogItem[]): CatalogItem {
   )
   sum.completion = sum.expected > 0 && allSeasonsVerified
     ? sum.owned / sum.expected : null
-  const gaps = ordered.filter(s => gapCount(s) > 0)
+  const gaps = ordered.filter(s => gapCount(s, includeUpcoming) > 0)
+  const eg = first.episode_group || ordered.find(s => s.episode_group)?.episode_group || null
+  const egOverride = first.episode_group_override || ordered.find(s => s.episode_group_override)?.episode_group_override || null
   return {
     ...first, key: `tvgroup:${first.media_source || 'themoviedb'}:${first.media_id}`,
     original_title: first.original_title || ordered.find(s => s.original_title)?.original_title || null,
+    ...(eg ? { episode_group: eg } : {}),
+    ...(egOverride ? { episode_group_override: egOverride } : {}),
     isTvGroup: true, seasons: ordered, season: null, summary: sum,
     actionable_targets: uniqueTargets(ordered.flatMap(s => s.actionable_targets || [])),
+    future_actionable_targets: uniqueTargets(ordered.flatMap(s => s.future_actionable_targets || [])),
     subscription_ids: [...new Set(ordered.flatMap(s => s.subscription_ids || []))],
     subscriptions: uniqueSubscriptions(ordered.flatMap(s => s.subscriptions || [])),
     library_ids: [...new Set(ordered.flatMap(s => s.library_ids || []))],
@@ -246,32 +264,95 @@ function aggregateSeasons(seasons: CatalogItem[]): CatalogItem {
 
 function movieUnit(movie: CatalogItem, collection: CatalogItem): CatalogItem {
   const eligible = movie.eligibility === 'eligible'
+  const isFuture = movie.eligibility === 'future'
   const owned = eligible && movie.inventory_state === 'owned' ? 1 : 0
   const missing = eligible && movie.inventory_state === 'missing' ? 1 : 0
   const unverified = eligible && movie.inventory_state === 'unverified' ? 1 : 0
   const targets = (collection.actionable_targets || []).filter((t: CatalogItem) => String(t.media_id) === String(movie.media_id))
+  const explicitFuture = (collection.future_actionable_targets || []).filter((t: CatalogItem) => String(t.media_id) === String(movie.media_id))
+  const futureTargets = explicitFuture.length
+    ? explicitFuture
+    : (isFuture && movie.inventory_state !== 'owned' && !movie.ignored && !movie.covered ? [targetFromMovie(movie)] : [])
   const libraryIds = (movie.library_ids && movie.library_ids.length) ? movie.library_ids : (collection.library_ids || [])
   return {
     ...movie, media_type: 'movie', isMovieUnit: true, collection_key: collection.key,
     collection_title: collection.title, movies: [movie], actionable_targets: targets,
+    future_actionable_targets: futureTargets,
     library_ids: libraryIds,
     subscriptions: movie.subscriptions || [],
     summary: { expected: eligible ? 1 : 0, owned, missing, unverified,
       actionable: targets.length, covered: movie.covered && missing ? 1 : 0,
       completion: eligible && !unverified ? owned : null,
-      future: movie.eligibility === 'future' ? 1 : 0, unknown_date: movie.eligibility === 'unknown_date' ? 1 : 0 },
+      future: isFuture ? 1 : 0, unknown_date: movie.eligibility === 'unknown_date' ? 1 : 0 },
   }
 }
 
-const PREPARED_CACHE = new WeakMap<CatalogItem, CatalogItem>()
+const PREPARED_CACHE_HIST = new WeakMap<CatalogItem, CatalogItem>()
+const PREPARED_CACHE_UPCOMING = new WeakMap<CatalogItem, CatalogItem>()
 
-/** Build once per catalog/type/group change; search text is not rebuilt on each keystroke. */
-export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = true): CatalogItem[] {
+function stripUpcomingFromItem(item: CatalogItem): CatalogItem | null {
+  if (item.media_type === 'tv') {
+    const s = item.summary || {}
+    const hasNonFuture = (s.expected || 0) > 0 || (s.owned || 0) > 0 || (s.missing || 0) > 0 || (s.unverified || 0) > 0
+    if (!hasNonFuture && (s.future || 0) > 0) return null
+    if (!(s.future > 0) && !(item.future_episodes?.length) && !(item.future_actionable_targets?.length)) return item
+    return {
+      ...item,
+      summary: { ...s, future: 0 },
+      future_episodes: [],
+      future_actionable_targets: [],
+    }
+  }
+  const movies = (item.movies || []).filter((m: CatalogItem) => m.eligibility !== 'future' || m.inventory_state === 'owned')
+  if ((item.movies || []).length > 0 && !movies.length) return null
+  const s = item.summary || {}
+  if (movies.length === (item.movies || []).length && !(s.future > 0) && !(item.future_actionable_targets?.length)) return item
+  return {
+    ...item,
+    movies,
+    summary: { ...s, future: 0 },
+    future_actionable_targets: [],
+  }
+}
+
+function hydrateUpcomingItem(item: CatalogItem): CatalogItem {
+  const existingFuture = item.future_actionable_targets || []
+  let futureTargets = existingFuture
+  if (!futureTargets.length && (item.summary?.future || 0) > 0 && !item.ignored) {
+    if (item.media_type === 'tv' && !item.isTvGroup && !item.covered) {
+      futureTargets = [targetFromItem(item)]
+    } else if (item.media_type === 'movie' && !item.isMovieUnit) {
+      futureTargets = (item.movies || [])
+        .filter((m: CatalogItem) => m.eligibility === 'future' && m.inventory_state !== 'owned' && !m.ignored && !m.covered)
+        .map(targetFromMovie)
+    }
+  }
+  const mergedTargets = futureTargets.length
+    ? uniqueTargets([...(item.actionable_targets || []), ...futureTargets])
+    : (item.actionable_targets || [])
+  if (futureTargets === existingFuture && mergedTargets === item.actionable_targets) return item
+  return { ...item, future_actionable_targets: futureTargets, actionable_targets: mergedTargets }
+}
+
+/** Build once per catalog/type/group/upcoming change; search text is not rebuilt on each keystroke. */
+export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = true, includeUpcoming = false): CatalogItem[] {
   let base: CatalogItem[] = items.filter(item => !item.ignored && !item.historical)
+  if (!includeUpcoming) {
+    base = base.map(stripUpcomingFromItem).filter((item): item is CatalogItem => item !== null)
+  } else {
+    base = base.map(hydrateUpcomingItem)
+  }
   if (type === 'movie') {
     const singles = new Map<string, CatalogItem>()
     for (const group of base) if (group.media_type === 'movie') {
-      for (const movie of group.movies || []) if (!movie.ignored && !singles.has(movie.key)) singles.set(movie.key, movieUnit(movie, group))
+      for (const movie of group.movies || []) {
+        if (movie.ignored) continue
+        if (!includeUpcoming && movie.eligibility === 'future' && movie.inventory_state !== 'owned') continue
+        if (!singles.has(movie.key)) {
+          const unit = movieUnit(movie, group)
+          singles.set(movie.key, includeUpcoming ? hydrateUpcomingItem(unit) : unit)
+        }
+      }
     }
     base = [...singles.values()]
   } else if (type === 'collection') base = base.filter(item => item.media_type === 'movie')
@@ -285,11 +366,12 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
       const seasons = grouped.get(key) || []
       seasons.push(item); grouped.set(key, seasons)
     }
-    for (const seasons of grouped.values()) rest.push(seasons.length === 1 ? seasons[0] : aggregateSeasons(seasons))
+    for (const seasons of grouped.values()) rest.push(seasons.length === 1 ? seasons[0] : aggregateSeasons(seasons, includeUpcoming))
     base = rest
   }
+  const cache = includeUpcoming ? PREPARED_CACHE_UPCOMING : PREPARED_CACHE_HIST
   return base.map(item => {
-    const cached = PREPARED_CACHE.get(item)
+    const cached = cache.get(item)
     if (cached) return cached
     const isCollection = item.media_type === 'movie' && !item.isMovieUnit
     const indexedMovies = isCollection
@@ -318,19 +400,19 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
         ],
       ),
     }
-    PREPARED_CACHE.set(item, prepared)
+    cache.set(item, prepared)
     return prepared
   })
 }
 
-export function matchesStatus(item: CatalogItem, status: string) {
+export function matchesStatus(item: CatalogItem, status: string, includeUpcoming = false) {
   switch (status) {
-    case 'actionable': return (item.actionable_targets || []).length > 0
-    case 'all_gaps': return gapCount(item) > 0
+    case 'actionable': return effectiveActionableTargets(item, includeUpcoming).length > 0
+    case 'all_gaps': return gapCount(item, includeUpcoming) > 0
     case 'covered': return subscriptionState(item) !== 'none'
     case 'unverified': return (item.summary?.unverified || 0) > 0
-    case 'future': return (item.summary?.future || 0) > 0
-    case 'owned': return item.summary?.expected > 0 && item.summary.owned === item.summary.expected
+    case 'future': return includeUpcoming && (item.summary?.future || 0) > 0
+    case 'owned': return item.summary?.expected > 0 && item.summary.owned === item.summary.expected && (!includeUpcoming || !(item.summary?.future > 0))
     default: return true
   }
 }
@@ -386,21 +468,28 @@ function matchingCollection(card: CatalogItem, p: CatalogPreferences, parsed: Pa
   if (!movies.length) return null
   const ids = new Set(movies.map(m => String(m.media_id)))
   const targets = (card.actionable_targets || []).filter((t: CatalogItem) => ids.has(String(t.media_id)))
+  const futureTargets = (card.future_actionable_targets || []).filter((t: CatalogItem) => ids.has(String(t.media_id)))
   const totals: CatalogItem = { expected: 0, owned: 0, missing: 0, unverified: 0, future: 0, unknown_date: 0, covered: 0 }
   for (const movie of movies) {
     if (movie.eligibility === 'eligible') {
       totals.expected++
       totals[movie.inventory_state]++
       if (movie.covered && movie.inventory_state === 'missing') totals.covered++
-    } else if (movie.eligibility === 'future' || movie.eligibility === 'unknown_date') {
-      totals[movie.eligibility]++
+    } else if (movie.eligibility === 'future' && p.includeUpcoming) {
+      totals.future++
+    } else if (movie.eligibility === 'unknown_date') {
+      totals.unknown_date++
     }
   }
   totals.completion = totals.expected && !totals.unverified && card.summary?.completion != null ? totals.owned / totals.expected : null
-  totals.actionable = targets.length
-  const gaps = movies.filter(m => m.eligibility === 'eligible' && ['missing', 'unverified'].includes(m.inventory_state))
+  totals.actionable = p.includeUpcoming ? uniqueTargets([...targets, ...futureTargets]).length : targets.length
+  const gaps = movies.filter(m =>
+    (m.eligibility === 'eligible' && ['missing', 'unverified'].includes(m.inventory_state))
+    || (p.includeUpcoming && m.eligibility === 'future' && m.inventory_state !== 'owned')
+  )
   return {
-    ...card, ...collectionOrdering(movies), movies, summary: totals, totalMovies: card.movies.length, actionable_targets: targets,
+    ...card, ...collectionOrdering(movies), movies, summary: totals, totalMovies: card.movies.length,
+    actionable_targets: targets, future_actionable_targets: futureTargets,
     subscription_ids: [...new Set(movies.flatMap(m => m.subscription_ids || []))],
     subscriptions: uniqueSubscriptions(movies.flatMap(m => m.subscriptions || [])),
     covered: gaps.length > 0 && gaps.every(m => m.covered),
@@ -441,14 +530,14 @@ export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
     if (p.completionMin !== null && (completion === null || completion < p.completionMin)) continue
     if (p.completionMax !== null && (completion === null || completion > p.completionMax)) continue
     if (p.missingMin !== null && (s.missing || 0) < p.missingMin) continue
-    for (const status of Object.keys(counts)) if (matchesStatus(item, status)) counts[status] += 1
-    if (matchesStatus(item, p.statusFilter)) result.push(item)
+    for (const status of Object.keys(counts)) if (matchesStatus(item, status, p.includeUpcoming)) counts[status] += 1
+    if (matchesStatus(item, p.statusFilter, p.includeUpcoming)) result.push(item)
   }
   const sortValue = (item: CatalogItem, field: string): number | null => {
     if (field === 'rating') return ratingOf(item)
     if (field === 'year') return numberOrNull('collectionYear' in item ? item.collectionYear : item.year, 1800, 2200)
     if (field === 'completion') return typeof item.summary?.completion === 'number' ? item.summary.completion : null
-    if (field === 'gaps') return gapCount(item)
+    if (field === 'gaps') return gapCount(item, p.includeUpcoming)
     return Number(item.summary?.[field] || 0)
   }
   const compare = (a: CatalogItem, b: CatalogItem, field: string, order: string) => {

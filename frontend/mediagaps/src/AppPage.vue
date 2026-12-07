@@ -73,7 +73,7 @@ const preferences = reactive(restoredPreferences())
 const {
   searchQuery, statusFilter, typeFilter, libraryFilter, gapFilter, subscriptionFilter, seasonGapFilter,
   ratingMin, votesMin, unratedOnly, secondarySort, secondaryDirection,
-  yearMin, yearMax, completionMin, completionMax, missingMin, groupTvSeasons, sortBy, sortDirection, viewMode,
+  yearMin, yearMax, completionMin, completionMax, missingMin, groupTvSeasons, includeUpcoming, sortBy, sortDirection, viewMode,
 } = toRefs(preferences)
 
 function recentYears(count: number) {
@@ -115,6 +115,10 @@ const detail = shallowRef<any>(null)
 const detailMovies = computed(() => detail.value?.kind === 'movie'
   ? withPresentation([detail.value.card], artwork.value)[0].movies || [] : [])
 const detailRows = ref<AnyItem[]>([])
+const episodeGroupsInfo = ref<any>(null)
+const episodeGroupsLoading = ref(false)
+const episodeGroupSaving = ref(false)
+const episodeGroupOverrides = ref<any[]>([])
 
 const settings = ref<any>(null)
 const settingsDraft = ref<any>(null)
@@ -182,7 +186,7 @@ function applyCatalog(result: any, authoritative = true) {
   selectedKeys.value = selectedKeys.value.filter(key => valid.has(key))
   if (detail.value?.card) {
     const old = detail.value
-    const candidates = prepareCatalog(catalogItems.value, old.card.isMovieUnit ? 'movie' : 'all', Boolean(old.card.isTvGroup))
+    const candidates = prepareCatalog(catalogItems.value, old.card.isMovieUnit ? 'movie' : 'all', Boolean(old.card.isTvGroup), includeUpcoming.value)
     const updated = candidates.find(item => item.key === old.card.key)
     if (updated) detail.value = { ...old, card: updated }
   }
@@ -240,14 +244,14 @@ function refreshCatalog(silent = false, afterCurrent = false): Promise<void> {
   return catalogReads.refresh(silent, afterCurrent)
 }
 
-const preparedItems = computed(() => prepareCatalog(catalogItems.value, typeFilter.value, groupTvSeasons.value))
+const preparedItems = computed(() => prepareCatalog(catalogItems.value, typeFilter.value, groupTvSeasons.value, includeUpcoming.value))
 const catalogQuery = computed(() => queryCatalog(preparedItems.value, preferences))
 const counts = computed(() => catalogQuery.value.counts)
 const displayItems = computed(() => catalogQuery.value.items)
 const selectedKeySet = computed(() => new Set(selectedKeys.value))
 const selectedCards = computed(() => displayItems.value.filter(item => selectedKeySet.value.has(item.key)))
-const selectedFillTargets = computed(() => collectTargets(selectedCards.value))
-const selectedUpgradeTargets = computed(() => collectTargets(selectedCards.value, true))
+const selectedFillTargets = computed(() => collectTargets(selectedCards.value, false, includeUpcoming.value))
+const selectedUpgradeTargets = computed(() => collectTargets(selectedCards.value, true, includeUpcoming.value))
 const renderedItems = computed(() => displayItems.value.slice(0, renderLimit.value))
 const ratingQuery = computed(() => numberOrNull(ratingMin.value) !== null || numberOrNull(votesMin.value) !== null ||
   unratedOnly.value || sortBy.value === 'rating' || secondarySort.value === 'rating')
@@ -339,6 +343,7 @@ const coverageHint = computed(() => {
 function clearFilters() {
   Object.assign(preferences, {
     ...DEFAULT_PREFERENCES, statusFilter: 'all', groupTvSeasons: groupTvSeasons.value,
+    includeUpcoming: includeUpcoming.value,
     viewMode: viewMode.value, sortBy: sortBy.value, sortDirection: sortDirection.value,
   })
 }
@@ -366,6 +371,11 @@ function exportGapsCsv() {
   URL.revokeObjectURL(a.href)
   showToast(`已导出 ${displayItems.value.length} 项缺口清单`, 'success')
 }
+
+watch(includeUpcoming, (val) => {
+  if (!val && statusFilter.value === 'future') statusFilter.value = 'actionable'
+  selectedKeys.value = []
+})
 
 watch([searchQuery, libraryFilter, ratingMin, votesMin, unratedOnly, yearMin, yearMax, gapFilter, subscriptionFilter],
   () => { selectedKeys.value = [] })
@@ -492,7 +502,7 @@ async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgra
 }
 
 async function quickCard(card: AnyItem, intent: 'fill_gap' | 'upgrade' = 'fill_gap') {
-  await cardAction(card.key, async () => { await quickSubscribeTargets(collectTargets([card], intent === 'upgrade'), intent) })
+  await cardAction(card.key, async () => { await quickSubscribeTargets(collectTargets([card], intent === 'upgrade', includeUpcoming.value), intent) })
 }
 
 async function quickMovieTarget(target: AnyItem) {
@@ -510,10 +520,10 @@ async function batchQuick(intent: 'fill_gap' | 'upgrade') {
   const cards = selectedCards.value
   if (!cards.length) return
   await guard(async () => {
-    const result = await quickSubscribeTargets(collectTargets(cards, intent === 'upgrade'), intent)
+    const result = await quickSubscribeTargets(collectTargets(cards, intent === 'upgrade', includeUpcoming.value), intent)
     if (!result) return
     const failed = new Set(result.items.filter(r => !['CREATED', 'SKIPPED_EXISTING'].includes(r.status)).map(r => targetKey(r.originalTarget)))
-    selectedKeys.value = cards.filter(card => collectTargets([card], intent === 'upgrade').some(target => failed.has(targetKey(target)))).map(card => card.key)
+    selectedKeys.value = cards.filter(card => collectTargets([card], intent === 'upgrade', includeUpcoming.value).some(target => failed.has(targetKey(target)))).map(card => card.key)
   })
 }
 
@@ -661,7 +671,7 @@ async function openNativeSubscribe(card: AnyItem) {
         if (['CANCELLED', 'PERMISSION_DENIED', 'HOST_DISPOSED'].includes(e?.code)) return
       }
     }
-    const targets = card.isMovieUnit ? [targetFromMovie(card)] : collectTargets([card])
+    const targets = card.isMovieUnit ? [targetFromMovie(card)] : collectTargets([card], false, includeUpcoming.value)
     await quickSubscribeTargets(targets, 'fill_gap')
   })
 }
@@ -732,6 +742,78 @@ async function loadVersions(row: AnyItem) {
   await guard(async () => {
     row.versions = await request('get', `units/${encodeURIComponent(row.key)}/versions`)
   }, true)
+}
+
+async function loadEpisodeGroups(mediaId: string, refresh = false) {
+  if (!mediaId) return
+  episodeGroupsLoading.value = true
+  try {
+    const q = refresh ? '?refresh=true' : ''
+    const data = await request('get', `tv/${encodeURIComponent(mediaId)}/episode-groups${q}`, undefined, undefined, 30000)
+    if (!disposed) episodeGroupsInfo.value = data
+  } catch (e: any) {
+    showToast(errorText(e), 'error')
+  } finally {
+    if (!disposed) episodeGroupsLoading.value = false
+  }
+}
+
+async function selectEpisodeGroup(mediaId: string, mode: 'auto' | 'default' | 'group', episodeGroupId?: string | null) {
+  if (!requireCurrentCatalog() || !mediaId) return
+  episodeGroupSaving.value = true
+  try {
+    await request('put', `tv/${encodeURIComponent(mediaId)}/episode-group`, {
+      mode,
+      episode_group_id: mode === 'group' ? episodeGroupId : null,
+    }, undefined, 30000)
+    const msg = mode === 'auto' ? '已恢复自动版本匹配并重算缺口' : mode === 'default' ? '已锁定 TMDB 默认版并重算缺口' : '已锁定剧集组并重算缺口'
+    showToast(msg, 'success')
+    catalogEtag = ''
+    await refreshCatalog(true, true)
+    if (detail.value && String(detail.value.card?.media_id) === String(mediaId)) {
+      const grouped = prepareCatalog(catalogItems.value, 'tv', true, includeUpcoming.value)
+      const updatedTv = grouped.find(item => String(item.media_id) === String(mediaId))
+      if (detail.value.kind === 'tv') {
+        const key = detail.value.card.key
+        const updatedSeason = (updatedTv?.isTvGroup ? updatedTv.seasons : [updatedTv]).find((s: AnyItem) => s?.key === key)
+        if (updatedSeason) {
+          const group = await request('get', `reports/groups/${encodeURIComponent(key)}`)
+          detail.value = { kind: 'tv', card: updatedSeason, group }
+          detailRows.value = group?.rows || []
+        } else if (updatedTv) {
+          detail.value = { kind: updatedTv.isTvGroup ? 'tvgroup' : 'tv', card: updatedTv }
+          detailRows.value = []
+        } else {
+          detail.value = null
+        }
+      } else if (updatedTv) {
+        detail.value = { kind: updatedTv.isTvGroup ? 'tvgroup' : 'tv', card: updatedTv }
+      }
+    }
+    await loadEpisodeGroups(mediaId, false)
+    void loadEpisodeGroupOverrides()
+  } catch (e: any) {
+    showToast(errorText(e), 'error')
+  } finally {
+    if (!disposed) episodeGroupSaving.value = false
+  }
+}
+
+async function loadEpisodeGroupOverrides() {
+  try {
+    const list = await request('get', 'episode-group-overrides', undefined, undefined, 8000)
+    if (!disposed && Array.isArray(list)) episodeGroupOverrides.value = list
+  } catch { /* Non-fatal when older backend */ }
+}
+
+async function deleteEpisodeGroupOverride(mediaId: string) {
+  await guard(async () => {
+    await request('delete', `episode-group-overrides/${encodeURIComponent(mediaId)}`, undefined, undefined, 30000)
+    showToast('已解除版本锁定并恢复自动匹配', 'success')
+    catalogEtag = ''
+    await loadEpisodeGroupOverrides()
+    await refreshCatalog(true, true)
+  })
 }
 
 function scheduleScanPoll() {
@@ -872,7 +954,7 @@ async function batchRestore(ids: string[]) {
 function switchTab(next: 'gaps' | 'ignore' | 'settings') {
   tab.value = next
   if (next === 'ignore') void guard(loadRules, true)
-  if (next === 'settings') void guard(async () => { await loadScans(); await loadSettings(); void loadScopeOptions() }, true)
+  if (next === 'settings') void guard(async () => { await loadScans(); await loadSettings(); void loadScopeOptions(); void loadEpisodeGroupOverrides() }, true)
 }
 
 function updateTheme(snapshot?: any) {
@@ -943,7 +1025,7 @@ onUnmounted(() => {
     <header class="mg-header">
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.5.3</small></h1>
+        <h1>MediaGaps <small>0.5.4</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
@@ -979,7 +1061,7 @@ onUnmounted(() => {
     </div>
 
     <section v-if="tab === 'gaps'" class="mg-section">
-      <StatsBar :summary="summary" :status-filter="statusFilter" @select-status="statusFilter = $event" />
+      <StatsBar :summary="summary" :status-filter="statusFilter" :include-upcoming="includeUpcoming" @select-status="statusFilter = $event" />
 
       <FilterToolbar
         :preferences="preferences"
@@ -1086,13 +1168,15 @@ onUnmounted(() => {
       :settings-revision="settingsRevision"
       :servers-info="serversInfo"
       :available-libraries="availableLibraries"
+      :episode-group-overrides="episodeGroupOverrides"
       :validation="validation"
       :suspects="suspects"
       :cleanup-info="cleanupInfo"
-      @refresh="guard(async () => { await loadScans(); await loadSettings(); void loadScopeOptions() })"
+      @refresh="guard(async () => { await loadScans(); await loadSettings(); void loadScopeOptions(); void loadEpisodeGroupOverrides() })"
       @start-scan="startScan"
       @scan-control="scanControl"
       @save-settings="saveSettings"
+      @delete-episode-group-override="deleteEpisodeGroupOverride"
       @export-diagnostics="exportDiagnostics"
       @cleanup="cleanup"
       @load-advanced="loadAdvanced"
@@ -1116,6 +1200,10 @@ onUnmounted(() => {
       :detail="detail"
       :detail-movies="detailMovies"
       :detail-rows="detailRows"
+      :include-upcoming="includeUpcoming"
+      :episode-groups-info="episodeGroupsInfo"
+      :episode-groups-loading="episodeGroupsLoading"
+      :episode-group-saving="episodeGroupSaving"
       :poster-config="posterConfig"
       :loading="loading"
       :mutations-ready="mutationsReady"
@@ -1134,6 +1222,8 @@ onUnmounted(() => {
       @ignore-episode="ignoreEpisode"
       @open-season="openSeasonDetail"
       @load-versions="loadVersions"
+      @load-episode-groups="loadEpisodeGroups"
+      @select-episode-group="selectEpisodeGroup"
     />
   </main>
 </template>

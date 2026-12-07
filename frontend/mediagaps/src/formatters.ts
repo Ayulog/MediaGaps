@@ -39,6 +39,22 @@ export function seasonLabel(item: CatalogItem): string {
   return item.season === null || item.season === undefined ? '' : `第 ${item.season} 季`
 }
 
+export function episodeGroupBadge(item: CatalogItem): { text: string; locked: boolean } | null {
+  if (item?.media_type !== 'tv') return null
+  const override = item.episode_group_override
+  const eg = item.episode_group
+  if (eg && typeof eg === 'object' && eg.id) {
+    const rawName = String(eg.name || eg.id).trim()
+    const shortName = rawName.length > 18 ? rawName.slice(0, 17) + '…' : rawName
+    const locked = Boolean(eg.locked || (override?.mode === 'group' && String(override.episode_group_id) === String(eg.id)))
+    return { text: `剧集组: ${shortName}`, locked }
+  }
+  if (override?.mode === 'default') {
+    return { text: 'TMDB 默认版', locked: true }
+  }
+  return null
+}
+
 export function episodeRanges(values: number[]): string {
   const nums = Array.from(new Set((values || []).map(Number).filter(n => Number.isFinite(n)))).sort((a, b) => a - b)
   if (!nums.length) return ''

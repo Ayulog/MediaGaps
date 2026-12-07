@@ -2,7 +2,7 @@
 import PosterImage from '../PosterImage'
 import type { PosterSettings } from '../presentation'
 import { subscriptionState, ratingOf, type CatalogItem } from '../catalog'
-import { ratingLabel, seasonLabel, missingText, seasonTags, singleTargetMovie } from '../formatters'
+import { ratingLabel, seasonLabel, missingText, seasonTags, singleTargetMovie, episodeGroupBadge } from '../formatters'
 
 defineProps<{
   card: CatalogItem
@@ -49,6 +49,9 @@ const emit = defineEmits<{
         <div class="mg-card-heading">
           <h3>{{ card.title || card.key }}</h3>
           <span v-if="card.media_type === 'tv' && card.season !== null && !card.isTvGroup" class="mg-season">{{ seasonLabel(card) }}</span>
+          <span v-if="episodeGroupBadge(card)" class="mg-badge mg-badge-eg" :title="episodeGroupBadge(card)?.locked ? '已手动锁定 TMDB 版本' : '已自动对齐 TMDB 剧集组'">
+            {{ episodeGroupBadge(card)?.text }}<template v-if="episodeGroupBadge(card)?.locked"> · 锁定</template>
+          </span>
           <span v-if="subscriptionState(card) !== 'none'" class="mg-badge mg-badge-green">
             {{ subscriptionState(card) === 'partial' ? '部分已订阅' : '已订阅' }}
           </span>
@@ -151,6 +154,7 @@ const emit = defineEmits<{
 .mg-badge-green { color: var(--mg-accent); background: var(--mg-accent-soft); }
 .mg-badge-amber { color: var(--mg-warning); background: var(--mg-warning-bg); }
 .mg-badge-blue { color: var(--mg-info); background: var(--mg-info-bg); }
+.mg-badge-eg { color: var(--mg-text); background: var(--mg-raised); border: 1px solid var(--mg-border); }
 .mg-meta { display: flex; gap: 9px; flex-wrap: wrap; margin: 0; color: var(--mg-muted); font-size: 12px; }
 .mg-missing { margin: 0; color: var(--mg-muted); font-size: 13px; line-height: 1.55; word-break: break-word; }
 .mg-season-tags { display: flex; flex-wrap: wrap; gap: 6px; }

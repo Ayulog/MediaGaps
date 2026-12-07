@@ -12,6 +12,7 @@ const props = defineProps<{
   settingsRevision: string
   serversInfo: { servers: Array<{ name: string; host?: string }>; selected?: string; error?: string | null }
   availableLibraries: Array<{ id: string; name: string; type?: string; excluded?: boolean }>
+  episodeGroupOverrides?: Array<{ media_id: string; mode: string; episode_group_id?: string | null; episode_group_name?: string; title?: string; year?: number | null; updated_at?: string }>
   validation: any
   suspects: any
   cleanupInfo: any
@@ -22,6 +23,7 @@ const emit = defineEmits<{
   (e: 'start-scan', kind: string): void
   (e: 'scan-control', task: any, control: string): void
   (e: 'save-settings'): void
+  (e: 'delete-episode-group-override', mediaId: string): void
   (e: 'export-diagnostics'): void
   (e: 'cleanup'): void
   (e: 'load-advanced'): void
@@ -178,6 +180,31 @@ function onSaveSettings() {
       </div>
     </div>
 
+    <div class="mg-panel">
+      <h3>已锁定的剧集 TMDB 版本</h3>
+      <p v-if="!(episodeGroupOverrides || []).length" class="mg-empty">
+        暂无手动锁定的剧集版本。可在任意剧集详情弹窗中点击“切换 TMDB 版本”进行锁定。
+      </p>
+      <div v-else class="mg-override-list">
+        <article v-for="item in episodeGroupOverrides" :key="item.media_id" class="mg-override-row">
+          <div class="mg-override-main">
+            <b>{{ item.title || `TMDB ${item.media_id}` }}</b>
+            <span v-if="item.year" class="mg-muted">({{ item.year }})</span>
+            <span class="mg-suspect-tag">
+              {{ item.mode === 'default' ? '已锁定 TMDB 默认版' : `已锁定剧集组：${item.episode_group_name || item.episode_group_id}` }}
+            </span>
+            <small class="mg-muted">TMDB {{ item.media_id }}</small>
+          </div>
+          <button
+            type="button"
+            class="mg-small"
+            :disabled="loading"
+            @click="emit('delete-episode-group-override', item.media_id)"
+          >解除锁定</button>
+        </article>
+      </div>
+    </div>
+
     <details class="mg-panel mg-advanced" @toggle="onAdvancedToggle">
       <summary>高级诊断与报告核验</summary>
       <div class="mg-toolbar">
@@ -301,4 +328,13 @@ function onSaveSettings() {
 .mg-suspect-members ul { margin: 6px 0 4px; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .mg-suspect-members li { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .mg-suspect-members code { font-family: monospace; color: var(--mg-accent); }
+.mg-override-list { display: flex; flex-direction: column; gap: 8px; }
+.mg-override-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  border-top: 1px solid var(--mg-border); padding-top: 9px;
+}
+.mg-override-row:first-child { border-top: 0; padding-top: 0; }
+.mg-override-main { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 13px; }
+.mg-override-main b { color: var(--mg-text); }
+.mg-small { padding: 5px 9px !important; font-size: 12px; }
 </style>

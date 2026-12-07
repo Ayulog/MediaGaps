@@ -328,14 +328,64 @@ test('pinyin, original_title, multi-term AND and -exclude search work across tit
   // Emby library filter
   assert.deepEqual(queryCatalog(base, prefs({ libraryFilter: 'lib-movies' })).items.map(x => x.key), ['collection:900'])
   assert.deepEqual(queryCatalog(base, prefs({ libraryFilter: 'lib-tv' })).items.map(x => x.key).sort(), ['tv:301:1', 'tv:302:1'])
-  // Future status filter & counts
-  const futureRes = queryCatalog(base, prefs({ statusFilter: 'future' }))
+  // Future status filter & counts: hidden when includeUpcoming is false (default), shown & merged when true
+  const histFuture = queryCatalog(base, prefs({ statusFilter: 'future' }))
+  assert.equal(histFuture.counts.future, 0)
+  const baseWithUpcoming = prepareCatalog([c1, tv1, tv2], 'all', true, true)
+  const futureRes = queryCatalog(baseWithUpcoming, prefs({ statusFilter: 'future', includeUpcoming: true }))
   assert.equal(futureRes.counts.future, 1)
   assert.deepEqual(futureRes.items.map(x => x.key), ['tv:302:1'])
-  // Preferences normalization keeps future & libraryFilter
-  const norm = normalizePreferences({ statusFilter: 'future', libraryFilter: 'lib-movies' })
+  // Preferences normalization keeps future when includeUpcoming=true, resets to actionable when false
+  const norm = normalizePreferences({ statusFilter: 'future', libraryFilter: 'lib-movies', includeUpcoming: true })
   assert.equal(norm.statusFilter, 'future')
   assert.equal(norm.libraryFilter, 'lib-movies')
+  assert.equal(norm.includeUpcoming, true)
+  const normOff = normalizePreferences({ statusFilter: 'future', includeUpcoming: false })
+  assert.equal(normOff.statusFilter, 'actionable')
+  assert.equal(normOff.includeUpcoming, false)
+})
+
+test('includeUpcoming toggle hides upcoming by default and merges upcoming into actionable gaps when enabled', () => {
+  const mixedCollection = {
+    key: 'collection:88', title: '科幻三部曲', media_type: 'movie', media_source: 'themoviedb', media_id: '10', year: 2020,
+    movies: [
+      film(10, 'owned', { title: '科幻1', year: 2020 }),
+      film(11, 'missing', { title: '科幻2', year: 2022 }),
+      film(12, 'unverified', { title: '科幻3', year: 2027, eligibility: 'future', date: '2027-05-01' }),
+      film(13, 'unverified', { title: '科幻4', year: null, eligibility: 'unknown_date', date: null }),
+    ],
+    summary: { expected: 2, owned: 1, missing: 1, unverified: 0, future: 1, unknown_date: 1, completion: 0.5 },
+    actionable_targets: [film(11, 'missing', { title: '科幻2', year: 2022 })],
+    future_actionable_targets: [film(12, 'unverified', { title: '科幻3', year: 2027, eligibility: 'future' })],
+  }
+  const pureFutureMovie = {
+    key: 'movie:99', title: '纯未上映电影', media_type: 'movie', media_source: 'themoviedb', media_id: '99', year: 2028,
+    movies: [film(99, 'unverified', { title: '纯未上映电影', year: 2028, eligibility: 'future', date: '2028-01-01' })],
+    summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 1, completion: null },
+    actionable_targets: [],
+    future_actionable_targets: [film(99, 'unverified', { title: '纯未上映电影', year: 2028, eligibility: 'future' })],
+  }
+  const pureFutureSeason = season(77, 2, {
+    title: '连载剧',
+    summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 8, completion: null },
+    actionable_targets: [],
+    future_actionable_targets: [{ key: 'tv:77:2', media_source: 'themoviedb', media_type: 'tv', media_id: '77', season: 2, title: '连载剧' }],
+  })
+
+  // Default (includeUpcoming = false): pure-future items hidden; collection hides future movie & only submits historical gap
+  const histPrepared = prepareCatalog([mixedCollection, pureFutureMovie, pureFutureSeason], 'all', true, false)
+  assert.deepEqual(histPrepared.map(x => x.key), ['collection:88'])
+  assert.equal(histPrepared[0].summary.future, 0)
+  assert.deepEqual(histPrepared[0].movies.map(m => m.media_id), ['10', '11', '13'])
+  assert.deepEqual(collectTargets(histPrepared, false, false).map(t => t.media_id), ['11'])
+
+  // Enabled (includeUpcoming = true): pure-future items shown & merged into actionable / all_gaps / collectTargets; unknown_date excluded
+  const upPrepared = prepareCatalog([mixedCollection, pureFutureMovie, pureFutureSeason], 'all', true, true)
+  const upQuery = queryCatalog(upPrepared, prefs({ statusFilter: 'actionable', includeUpcoming: true }))
+  assert.equal(upQuery.counts.actionable, 3)
+  assert.equal(upQuery.counts.all_gaps, 3)
+  assert.equal(upQuery.counts.future, 3)
+  assert.deepEqual(collectTargets(upQuery.items, false, true).map(t => t.media_id).sort(), ['11', '12', '77', '99'])
 })
 
 test('formatters handle dirty_step, library_retries objects without [object Object], and subscription state', () => {
@@ -387,13 +437,13 @@ test('aggregateSeasons keeps verified completion across future seasons, blocks s
   const mixed = prepareCatalog([
     season(50, 1, { summary: { expected: 10, owned: 10, missing: 0, unverified: 0, future: 0, completion: 1 } }),
     season(50, 2, { summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 8, completion: null }, actionable_targets: [] }),
-  ], 'tv', true)[0]
+  ], 'tv', true, true)[0]
   assert.equal(mixed.summary.completion, 1)
 
   const stale = prepareCatalog([
     season(51, 1, { metadata_stale: true, summary: { expected: 10, owned: 10, missing: 0, unverified: 0, future: 0, completion: null } }),
     season(51, 2, { summary: { expected: 0, owned: 0, missing: 0, unverified: 0, future: 4, completion: null } }),
-  ], 'tv', true)[0]
+  ], 'tv', true, true)[0]
   assert.equal(stale.summary.completion, null)
 
   assert.equal(

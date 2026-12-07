@@ -528,7 +528,7 @@ class MetadataReadAdapter:
         for stub in stubs[:20]:
             gid = stub['id']
             raw_seasons = group_seasons_fn(group_id=gid) or []
-            if not raw_seasons or len(raw_seasons) > 30:
+            if not raw_seasons or len(raw_seasons) > 50:
                 continue
             seasons_map = {}
             for s_idx, sea in enumerate(raw_seasons, start=1):
@@ -539,14 +539,36 @@ class MetadataReadAdapter:
                 if ep_count is not None and ep_count <= 0:
                     continue
                 raw_eps = episodes_fn(tmdbid=int(media_id), season=s_num, episode_group=gid) or []
-                eps = []
-                for ep_idx, ep in enumerate(raw_eps, start=1):
+                parsed_eps = []
+                for ep in raw_eps:
                     ep_no = ep.get('episode_number') if isinstance(ep, dict) else getattr(ep, 'episode_number', None)
+                    ep_order = ep.get('order') if isinstance(ep, dict) else getattr(ep, 'order', None)
                     ep_name = ep.get('name') if isinstance(ep, dict) else getattr(ep, 'name', '')
                     ep_air = ep.get('air_date') if isinstance(ep, dict) else getattr(ep, 'air_date', None)
+                    parsed_eps.append((ep_no, ep_order, str(ep_name or ''), ep_air))
+                if not parsed_eps:
+                    continue
+                orders = [o for _, o, _, _ in parsed_eps if type(o) is int and o >= 0]
+                ep_nos = [n for n, _, _, _ in parsed_eps if type(n) is int and n >= 1]
+                use_order = len(orders) == len(parsed_eps) and len(set(orders)) == len(parsed_eps)
+                zero_based_order = use_order and any(o == 0 for o in orders)
+                use_ep_no = (
+                    not use_order
+                    and len(ep_nos) == len(parsed_eps)
+                    and len(set(ep_nos)) == len(parsed_eps)
+                    and min(ep_nos) == 1
+                )
+                eps = []
+                for ep_idx, (ep_no, ep_order, ep_name, ep_air) in enumerate(parsed_eps, start=1):
+                    if use_order:
+                        final_no = ep_order + 1 if zero_based_order else ep_order
+                    elif use_ep_no:
+                        final_no = ep_no
+                    else:
+                        final_no = ep_idx
                     eps.append({
-                        'episode_number': ep_no if type(ep_no) is int and ep_no >= 1 else ep_idx,
-                        'name': str(ep_name or ''),
+                        'episode_number': final_no,
+                        'name': ep_name,
                         'air_date': ep_air,
                     })
                 if eps:

@@ -1,14 +1,17 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+
 const props = defineProps<{
   summary: Record<string, any>
   statusFilter: string
+  includeUpcoming?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'select-status', status: string): void
 }>()
 
-const items = [
+const allItems = [
   { key: 'expected', label: '应有', status: 'all' },
   { key: 'owned', label: '已拥有', status: 'owned' },
   { key: 'missing', label: '缺失', status: 'all_gaps' },
@@ -18,13 +21,15 @@ const items = [
   { key: 'future', label: '即将上映', status: 'future' },
 ] as const
 
+const items = computed(() => props.includeUpcoming ? allItems : allItems.filter(item => item.key !== 'future'))
+
 function onClick(status: string) {
   emit('select-status', props.statusFilter === status ? 'all' : status)
 }
 </script>
 
 <template>
-  <div class="mg-stats" role="group" aria-label="媒体统计快捷筛选">
+  <div class="mg-stats" :class="{ 'is-six': !includeUpcoming }" role="group" aria-label="媒体统计快捷筛选">
     <button
       v-for="item in items"
       :key="item.key"
@@ -42,6 +47,7 @@ function onClick(status: string) {
 
 <style scoped>
 .mg-stats { display: grid; grid-template-columns: repeat(7, minmax(96px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.mg-stats.is-six { grid-template-columns: repeat(6, minmax(96px, 1fr)); }
 .mg-stat-card {
   display: block; text-align: left; font: inherit; cursor: pointer;
   border: 1px solid var(--mg-border); border-radius: 12px; padding: 12px 14px;

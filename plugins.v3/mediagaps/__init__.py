@@ -23,7 +23,7 @@ class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
     plugin_desc = 'Emby 跨库库存核对与媒体缺口工作台；STRM 与本地统一识别，支持一键补缺与洗版'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.5.3'
+    plugin_version = '0.5.4'
     plugin_author = 'MediaGaps'
     author_url = 'https://github.com/Ayulog/MediaGaps'
     plugin_config_prefix = 'mediagaps_'

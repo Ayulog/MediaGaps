@@ -80,7 +80,7 @@ onUnmounted(() => { observer?.disconnect() })
 
 <template>
   <section ref="rootEl" class="mg-config" :data-theme="theme">
-    <h2>MediaGaps 设置 <small>0.5.3</small></h2>
+    <h2>MediaGaps 设置 <small>0.5.4</small></h2>
     <p class="mg-lead">支持 Emby 4.8+ 媒体库缺口核对；启用后请在媒体缺口页面点击“首次扫描”。多 Emby 服务器及排除媒体库可在插件页面“扫描与设置”中选择。</p>
 
     <div class="mg-config-checks">

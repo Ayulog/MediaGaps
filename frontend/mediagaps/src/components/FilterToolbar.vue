@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onUnmounted } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import type { CatalogPreferences } from '../catalog'
 import { STATUS_LABELS, STATUS_ORDER } from '../formatters'
 
@@ -27,6 +27,9 @@ const emit = defineEmits<{
 }>()
 
 const moreFilters = ref(false)
+const visibleStatuses = computed(() =>
+  props.preferences.includeUpcoming ? STATUS_ORDER : STATUS_ORDER.filter(s => s !== 'future'),
+)
 const localSearch = ref(props.preferences.searchQuery)
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -88,6 +91,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
         <option v-for="lib in libraries" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
       </select>
       <label class="mg-inline-check"><input v-model="preferences.groupTvSeasons" type="checkbox"> 同剧多季合并</label>
+      <label class="mg-inline-check" title="开启后显示即将上映/未播项目，并并入待补缺以便一键预订阅"><input v-model="preferences.includeUpcoming" type="checkbox"> 包含即将上映</label>
       <select v-model="preferences.sortBy" aria-label="排序字段">
         <option value="missing">确定缺失数量</option>
         <option value="gaps">全部缺口数量</option>
@@ -167,7 +171,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
 
     <div class="mg-pills" role="group" aria-label="状态筛选">
       <button
-        v-for="status in STATUS_ORDER"
+        v-for="status in visibleStatuses"
         :key="status"
         type="button"
         :class="{ 'is-active': preferences.statusFilter === status }"

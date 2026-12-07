@@ -113,7 +113,14 @@ function mount(handlers = {}) {
       if (route === 'servers') return envelope({ servers: [], selected: '', error: null })
       if (route === 'libraries/available') return envelope([])
       if (route === 'ignore-rules') return envelope([])
+      if (route === 'episode-group-overrides') return envelope([])
       throw new Error(`Unexpected GET ${route}`)
+    },
+    async put(url, body, options) {
+      const route = url.split('/v1/')[1]; calls.push(['put', route, body, options])
+      if (handlers.put) return handlers.put(route, body, options)
+      if (handlers.post) return handlers.post(route, body, options)
+      throw new Error(`Unexpected PUT ${route}`)
     },
     async post(url, body, options) {
       const route = url.split('/v1/')[1]; calls.push(['post', route, body, options])
@@ -362,7 +369,15 @@ try {
     })
     await settle()
 
-    // 1) Click top stat card "即将上映" -> toggles statusFilter to future and shows both future items
+    // 1) Upcoming toggle defaults to OFF (hides 即将上映 stat card & future-only movie); turning it ON reveals both & merges pre-subscribe targets
+    assert.equal([...mounted.element.querySelectorAll('.mg-stats button')].some(b => b.textContent.includes('即将上映')), false)
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 1)
+    const upcomingCheck = [...mounted.element.querySelectorAll('.mg-inline-check')]
+      .find(l => l.textContent.includes('包含即将上映')).querySelector('input')
+    upcomingCheck.checked = true
+    upcomingCheck.dispatchEvent(new Event('change', { bubbles: true }))
+    await settle()
+    // Click top stat card "即将上映" -> toggles statusFilter to future and shows both future items
     await click('即将上映', mounted.element.querySelector('.mg-stats'))
     assert.equal(mounted.element.querySelectorAll('.mg-card').length, 2)
     // Filter by Emby library "电影库" -> only 流浪地球3
@@ -530,6 +545,97 @@ try {
     for (let n=0;n<60 && !matches();n++) { await new Promise(resolve=>setTimeout(resolve,100)); await settle() }
     assert.ok(matches(), 'each requested card has its own poster and TMDB score')
     assert.equal(mounted.calls.filter(c=>c[0]==='post').length,0)
+  })
+
+  await check('v0.5.4 TMDB episode group badge, DetailDialog version switcher, and SettingsTab locked overrides', async () => {
+    let lockedMode = null
+    let deletedOverride = null
+    const mhCard = {
+      key: 'tv:71446:1', media_source: 'themoviedb', media_type: 'tv', media_id: '71446',
+      title: '纸房子', original_title: 'La casa de papel', season: 1, year: 2017,
+      poster: '/mh.jpg', vote_average: 8.3, vote_count: 5000, ignored: false, covered: false,
+      library_ids: ['lib-tv'], subscription_ids: [], subscriptions: [],
+      episode_group: { id: 'eg-netflix', name: 'Netflix (Parts)', type: 4, locked: false },
+      missing_episodes: [13], unverified_episodes: [], future_episodes: [], movies: [],
+      summary: { expected: 13, owned: 12, missing: 1, unverified: 0, future: 0, completion: 12 / 13, actionable: 1 },
+      actionable_targets: [{ key: 'tv:71446:1', media_source: 'themoviedb', media_type: 'tv', media_id: '71446', season: 1, title: '纸房子', episode_group: 'eg-netflix' }],
+      future_actionable_targets: [],
+    }
+    const egInfo = {
+      media_id: '71446', title: '纸房子', observed_total: 47,
+      observed_seasons: [{ season: 1, count: 12 }, { season: 2, count: 9 }, { season: 3, count: 8 }, { season: 4, count: 8 }, { season: 5, count: 10 }],
+      override: null, auto_selected_id: 'eg-netflix', effective_mode: 'group', effective_id: 'eg-netflix',
+      default: {
+        id: null, mode: 'default', name: 'TMDB 默认版（播出顺序）', type: null, type_label: '默认播出顺序',
+        season_count: 3, total_episodes: 41, eligible_total: 41, eligible_owned: 29, eligible_missing: 12,
+        fits: false, extra_count: 18, fully_satisfied: false,
+        seasons: [{ season: 1, episodes: 15, owned: 12, missing: 3 }],
+      },
+      groups: [{
+        id: 'eg-netflix', mode: 'group', name: 'Netflix (Parts)', type: 4, type_label: '流媒体 / 数字版',
+        season_count: 5, total_episodes: 48, eligible_total: 48, eligible_owned: 47, eligible_missing: 1,
+        fits: true, extra_count: 0, fully_satisfied: false,
+        seasons: [{ season: 1, episodes: 13, owned: 12, missing: 1 }],
+      }],
+    }
+    const overridesList = [{
+      media_id: '71446', mode: 'group', episode_group_id: 'eg-netflix', episode_group_name: 'Netflix (Parts)',
+      title: '纸房子', year: 2017, updated_at: '2026-12-06T12:00:00Z',
+    }]
+    mount({
+      get: route => {
+        if (route === 'reports/catalog' || route.startsWith('reports/catalog?')) {
+          return envelope({ ...synthetic(1), presentation_version: 2, items: [mhCard] })
+        }
+        if (route === 'reports/presentation') return envelope({})
+        if (decodeURIComponent(route) === 'reports/groups/tv:71446:1') {
+          return envelope({
+            key: 'tv:71446:1',
+            rows: [{ key: 'themoviedb:tv:71446:1:13', episode: 13, inventory_state: 'missing', eligibility: 'eligible', date: '2017-12-20' }],
+          })
+        }
+        if (route.startsWith('tv/71446/episode-groups')) return envelope(egInfo)
+        if (route === 'episode-group-overrides') return envelope(deletedOverride ? [] : overridesList)
+        return undefined
+      },
+      put: (route, body) => {
+        if (route === 'tv/71446/episode-group') {
+          lockedMode = body
+          return envelope({ media_id: '71446', mode: body.mode, effective_episode_group: body.mode === 'group' ? { id: body.episode_group_id, name: 'Netflix (Parts)', locked: true } : null })
+        }
+        throw new Error(`Unexpected PUT ${route}`)
+      },
+      delete: route => {
+        if (route === 'episode-group-overrides/71446') {
+          deletedOverride = '71446'
+          return envelope({ media_id: '71446', mode: 'auto' })
+        }
+        throw new Error(`Unexpected DELETE ${route}`)
+      },
+    })
+    await settle()
+    // Card shows episode group badge
+    assert.match(mounted.element.querySelector('.mg-card').textContent, /剧集组: Netflix \(Parts\)/)
+    // Open detail -> expand TMDB version switcher -> inspect Emby local & lock Netflix version
+    await click('详情', mounted.element.querySelector('.mg-card'))
+    const dialog = mounted.element.querySelector('dialog')
+    await click('切换 TMDB 版本', dialog)
+    assert.match(dialog.textContent, /Emby 本地/)
+    assert.match(dialog.textContent, /Netflix \(Parts\)/)
+    assert.match(dialog.textContent, /流媒体 \/ 数字版/)
+    const lockBtns = [...dialog.querySelectorAll('.mg-eg-option button')]
+    assert.equal(lockBtns.length, 2)
+    lockBtns[1].click()
+    await settle()
+    assert.deepEqual(lockedMode, { mode: 'group', episode_group_id: 'eg-netflix' })
+    await click('关闭', dialog)
+
+    // SettingsTab displays locked TMDB versions list and allows unlocking
+    await click('扫描与设置')
+    assert.match(mounted.element.textContent, /已锁定的剧集 TMDB 版本/)
+    assert.match(mounted.element.textContent, /已锁定剧集组：Netflix \(Parts\)/)
+    await click('解除锁定')
+    assert.equal(deletedOverride, '71446')
   })
 
   console.log(JSON.stringify({ kind: 'offline_mounted_vue_dom', real_browser_paint: false,

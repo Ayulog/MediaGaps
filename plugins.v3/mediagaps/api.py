@@ -26,6 +26,10 @@ from .services.retention import cleanup_generations, cleanup_idempotency
 from .services.suspects import build_suspects
 from .services.validation import validate_report
 from .services.diagnostics import build_bundle
+from .services.episode_groups import (
+    OVERRIDE_NS, get_override, group_type_label, observed_tv_units,
+    normalize_seasons_map, evaluate_seasons_map, select_episode_group,
+)
 
 
 class Envelope(BaseModel):
@@ -148,6 +152,12 @@ class CleanupInput(Input):
     keep_generations: int = Field(default=5, ge=2, le=10)
 
 
+class EpisodeGroupOverrideInput(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+    mode: Literal['auto', 'default', 'group']
+    episode_group_id: str | None = Field(default=None, max_length=64)
+
+
 def actor(user):
     if not user.is_superuser or not user.name:
         raise HTTPException(403, '仅限已登录的超级用户')
@@ -252,6 +262,11 @@ class API:
             ('POST', 'ignore-rules/batch', self.rule_add_batch),
             ('POST', 'ignore-rules/batch-delete', self.rule_delete_batch),
             ('DELETE', 'ignore-rules/{record_id}', self.rule_delete),
+            ('GET', 'tv/{media_id}/episode-groups', self.tv_episode_groups),
+            ('PUT', 'tv/{media_id}/episode-group', self.tv_episode_group_set),
+            ('POST', 'tv/{media_id}/episode-group', self.tv_episode_group_set),
+            ('GET', 'episode-group-overrides', self.episode_group_overrides),
+            ('DELETE', 'episode-group-overrides/{media_id}', self.episode_group_override_delete),
             ('GET', 'subscriptions', self.subscriptions),
             ('GET', 'diagnostics', self.diagnostics),
             ('GET', 'diagnostics/suspects', self.suspects),
@@ -555,7 +570,7 @@ class API:
         if coverage:
             coverage._load(ttl)
         catalog_rev = int(active.get('catalog_revision', 0))
-        key = ('catalog-v7', self.plugin.context.get('scope_id'), active.get('generation'),
+        key = ('catalog-v8', self.plugin.context.get('scope_id'), active.get('generation'),
                catalog_rev, self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         etag = digest(list(key))[:24]
         if client_etag and client_etag == etag:
@@ -610,6 +625,11 @@ class API:
         all_sub_index = subscription_index(raw_subs)
         active_subs = [s for s in raw_subs if _sub_is_active(s)]
         sub_index = subscription_index(active_subs)
+        eg_overrides = {
+            str(rec.get('media_id')): rec
+            for rec in self.store.list_all(OVERRIDE_NS)
+            if isinstance(rec, dict) and rec.get('media_id') and rec.get('mode') in ('default', 'group')
+        }
         catalog_items = []
         for group in groups:
             rows = group.get('rows') or []
@@ -646,6 +666,7 @@ class API:
 
             group_eg = group.get('episode_group') if isinstance(group.get('episode_group'), dict) else None
             group_eg_id = str(group_eg['id']) if group_eg and group_eg.get('id') else None
+            series_override = eg_overrides.get(group_media_id) if is_tv else None
 
             def _row_covered(r, _matched=matched_subs, _is_tv=is_tv, _eg_id=group_eg_id):
                 if r.get('covered'):
@@ -662,25 +683,30 @@ class API:
                 and r.get('eligibility') == 'eligible'
                 and r.get('inventory_state') in ('missing', 'unverified')
             ]
+            future_uncovered_rows = [
+                r for r in rows
+                if not r.get('ignored')
+                and r.get('eligibility') == 'future'
+                and r.get('inventory_state') != 'owned'
+                and not _row_covered(r)
+            ]
             group_covered = bool(
                 missing_or_unverified_rows
                 and all(_row_covered(r) for r in missing_or_unverified_rows)
             )
             if is_tv:
-                actionable_targets = (
-                    [{
-                        'key': group['key'],
-                        'media_source': media_source,
-                        'media_type': 'tv',
-                        'media_id': group_media_id,
-                        'title': group.get('title') or first_row.get('title') or '',
-                        'year': first_row.get('year') if first_row.get('year') is not None else group_year,
-                        'season': season,
-                        **({'episode_group': group_eg_id} if group_eg_id else {}),
-                    }]
-                    if missing_or_unverified_rows and not group_covered
-                    else []
-                )
+                tv_target = {
+                    'key': group['key'],
+                    'media_source': media_source,
+                    'media_type': 'tv',
+                    'media_id': group_media_id,
+                    'title': group.get('title') or first_row.get('title') or '',
+                    'year': first_row.get('year') if first_row.get('year') is not None else group_year,
+                    'season': season,
+                    **({'episode_group': group_eg_id} if group_eg_id else {}),
+                }
+                actionable_targets = [tv_target] if missing_or_unverified_rows and not group_covered else []
+                future_actionable_targets = [tv_target] if future_uncovered_rows else []
             else:
                 actionable_targets = [
                     {
@@ -697,6 +723,18 @@ class API:
                     and r.get('eligibility') == 'eligible'
                     and r.get('inventory_state') in ('missing', 'unverified')
                     and not _row_covered(r)
+                ]
+                future_actionable_targets = [
+                    {
+                        'key': r['key'],
+                        'media_source': r.get('media_source') or 'themoviedb',
+                        'media_type': 'movie',
+                        'media_id': str(r.get('media_id') or ''),
+                        'title': r.get('title') or group.get('title') or '',
+                        'year': r.get('year') if r.get('year') is not None else _extract_year(r),
+                        'season': None,
+                    }
+                    for r in future_uncovered_rows
                 ]
             # Collect Emby library IDs from group metadata and row evidence refs.
             lib_ids = set(group.get('library_ids') or [])
@@ -716,6 +754,11 @@ class API:
                 'poster': group.get('poster'),
                 'season': season,
                 **({'episode_group': group_eg} if group_eg else {}),
+                **({'episode_group_override': {
+                    'mode': series_override['mode'],
+                    'episode_group_id': series_override.get('episode_group_id'),
+                    'episode_group_name': series_override.get('episode_group_name', ''),
+                }} if series_override else {}),
                 'library_ids': sorted(lib_ids),
                 'historical': bool(group.get('historical')),
                 'ignored': all(r.get('ignored') for r in rows) if rows else False,
@@ -769,6 +812,7 @@ class API:
                     for r in rows if r.get('media_type') == 'movie'
                 ],
                 'actionable_targets': actionable_targets,
+                'future_actionable_targets': future_actionable_targets,
             })
         return {
             'generation': active['generation'],
@@ -984,6 +1028,10 @@ class API:
         rows = [row for row in group.get('rows', []) if not row.get('ignored')
                 and row.get('eligibility') == 'eligible'
                 and row.get('inventory_state') in ('missing', 'unverified')]
+        if not rows:
+            rows = [row for row in group.get('rows', []) if not row.get('ignored')
+                    and row.get('eligibility') == 'future'
+                    and row.get('inventory_state') != 'owned']
         return rows, eg_id
 
     def _quick_existing_result(self, target, matches, intent):
@@ -1337,6 +1385,273 @@ class API:
         if restored:
             self._invalidate_ignore_caches()
         return response({'restored': restored})
+
+    @staticmethod
+    def _validate_tv_media_id(media_id):
+        mid = str(media_id or '').strip()
+        if not re.fullmatch(r'[1-9][0-9]*', mid):
+            raise DomainError('INVALID_TARGET', '无效的剧集 TMDB ID')
+        return mid
+
+    @staticmethod
+    def _season_summary_list(seasons_map, observed_by_season, today, buffer_days):
+        from .domain.models import eligibility
+        rows = []
+        for s_num in sorted(seasons_map):
+            eps = seasons_map[s_num]
+            obs = observed_by_season.get(s_num, set())
+            ep_nos = {ep['episode_number'] for ep in eps if type(ep.get('episode_number')) is int}
+            elig_nos = {
+                ep['episode_number'] for ep in eps
+                if type(ep.get('episode_number')) is int
+                and eligibility(ep.get('air_date'), today, buffer_days) == 'eligible'
+            }
+            future_nos = {
+                ep['episode_number'] for ep in eps
+                if type(ep.get('episode_number')) is int
+                and eligibility(ep.get('air_date'), today, buffer_days) == 'future'
+            }
+            rows.append({
+                'season': s_num,
+                'episodes': len(ep_nos),
+                'owned': len(obs & ep_nos),
+                'eligible': len(elig_nos),
+                'missing': len(elig_nos - obs),
+                'future': len(future_nos),
+            })
+        return rows
+
+    @guarded
+    def tv_episode_groups(self, media_id: str, refresh: bool = Query(default=False),
+                          user=Depends(get_current_active_superuser)):
+        actor(user)
+        mid = self._validate_tv_media_id(media_id)
+        scanner = getattr(self.plugin, 'scanner', None)
+        if scanner is None:
+            raise DomainError('STORAGE_UNAVAILABLE')
+        active = self.store.get('state', 'active') or {}
+        inv_gen = active.get('inventory_generation') or active.get('generation')
+        server_ver = (active.get('server') or {}).get('version')
+        title_key = f'themoviedb:tv:{mid}'
+        items = (self.store.get('title_items:' + inv_gen, title_key, {'items': []}) or {}).get('items') or () if inv_gen else ()
+        observed = observed_tv_units(
+            items, emby_version=server_ver,
+            multi_episode_limit=self.plugin.config.get('multi_episode_limit', 100),
+        )
+        obs_by_season = {}
+        for s_num, ep_no in observed:
+            obs_by_season.setdefault(s_num, set()).add(ep_no)
+
+        adapter = scanner.metadata_factory()
+        title_rec = scanner.cache.get_record('title:' + title_key) or {}
+        title_data = title_rec.get('value') if isinstance(title_rec, dict) else None
+        if not isinstance(title_data, dict) or not isinstance(title_data.get('seasons'), list):
+            title_data = adapter.title('tv', mid)
+            scanner.cache.put('title:' + title_key, title_data, 24 * 3600)
+
+        eg_list = scanner._load_episode_groups(mid, title_data=title_data, adapter=adapter, force_refresh=bool(refresh))
+        today = scanner._today()
+        buffer_days = self.plugin.config.get('tv_buffer_days', 1)
+
+        # Build default aired seasons_map using cached season details where available, falling back to title season counts.
+        default_seasons_map = {}
+        first_air = title_data.get('first_air_date') or '2000-01-01'
+        for sea in title_data.get('seasons') or ():
+            if not isinstance(sea, dict):
+                continue
+            s_num = sea.get('season_number')
+            if type(s_num) is not int or s_num < 1:
+                continue
+            cached_season = (scanner.cache.get_record(f'season:{mid}:{s_num}') or {}).get('value')
+            if isinstance(cached_season, dict) and isinstance(cached_season.get('episodes'), list) and cached_season['episodes']:
+                default_seasons_map[s_num] = [
+                    {
+                        'episode_number': ep.get('episode_number') or idx,
+                        'name': str(ep.get('name') or ''),
+                        'air_date': ep.get('air_date'),
+                    }
+                    for idx, ep in enumerate(cached_season['episodes'], start=1)
+                    if isinstance(ep, dict)
+                ]
+            else:
+                cnt = sea.get('episode_count')
+                if type(cnt) is int and cnt > 0:
+                    s_air = sea.get('air_date') or first_air
+                    default_seasons_map[s_num] = [
+                        {'episode_number': n, 'name': '', 'air_date': s_air}
+                        for n in range(1, cnt + 1)
+                    ]
+
+        default_metrics = evaluate_seasons_map(default_seasons_map, observed, today, buffer_days)
+        default_option = {
+            'id': None,
+            'mode': 'default',
+            'name': 'TMDB 默认版（播出顺序）',
+            'type': None,
+            'type_label': '默认播出顺序',
+            'season_count': len(default_seasons_map),
+            'total_episodes': default_metrics['total_episodes'],
+            'eligible_total': default_metrics['eligible_total'],
+            'eligible_owned': default_metrics['eligible_owned'],
+            'eligible_missing': default_metrics['eligible_missing'],
+            'future_count': default_metrics['future_count'],
+            'fits': default_metrics['fits'],
+            'extra_count': default_metrics['extra_count'],
+            'fully_satisfied': default_metrics['fully_satisfied'],
+            'all_observed_seasons_exact': default_metrics['all_observed_seasons_exact'],
+            'seasons': self._season_summary_list(default_seasons_map, obs_by_season, today, buffer_days),
+        }
+
+        group_options = []
+        for grp in eg_list:
+            if not isinstance(grp, dict) or not grp.get('id'):
+                continue
+            s_map = normalize_seasons_map(grp.get('seasons'))
+            if not s_map:
+                continue
+            m = evaluate_seasons_map(s_map, observed, today, buffer_days)
+            group_options.append({
+                'id': str(grp['id']),
+                'mode': 'group',
+                'name': str(grp.get('name') or grp['id']),
+                'type': grp.get('type'),
+                'type_label': group_type_label(grp.get('type')),
+                'season_count': len(s_map),
+                'total_episodes': m['total_episodes'],
+                'eligible_total': m['eligible_total'],
+                'eligible_owned': m['eligible_owned'],
+                'eligible_missing': m['eligible_missing'],
+                'future_count': m['future_count'],
+                'fits': m['fits'],
+                'extra_count': m['extra_count'],
+                'fully_satisfied': m['fully_satisfied'],
+                'all_observed_seasons_exact': m['all_observed_seasons_exact'],
+                'seasons': self._season_summary_list(s_map, obs_by_season, today, buffer_days),
+            })
+
+        # Sort group options: fully satisfied first, then fits, then fewest missing
+        group_options.sort(key=lambda o: (
+            0 if o['fully_satisfied'] else 1,
+            0 if o['fits'] else 1,
+            o['eligible_missing'],
+            o['name'],
+        ))
+
+        override = get_override(self.store, mid)
+        auto_selected = select_episode_group(
+            eg_list, observed, title_data, today, buffer_days,
+            override=None, use_episode_groups=bool(self.plugin.config.get('use_episode_groups', True)),
+            default_metrics=default_metrics,
+        )
+        effective_eg = select_episode_group(
+            eg_list, observed, title_data, today, buffer_days,
+            override=override, use_episode_groups=bool(self.plugin.config.get('use_episode_groups', True)),
+            default_metrics=default_metrics,
+        )
+        # Also inspect active report groups in case active report differs before a rescan
+        current_report_eg = None
+        if active.get('generation'):
+            prefix = f'tv:{mid}:'
+            if hasattr(self.store, 'records_with_prefixes'):
+                rep_groups = [g for _, g in self.store.records_with_prefixes('groups:' + active['generation'], (prefix,))]
+            else:
+                rep_groups = [g for g in self.store.list_all('groups:' + active['generation']) if g.get('key', '').startswith(prefix)]
+            for rg in rep_groups:
+                if isinstance(rg, dict) and isinstance(rg.get('episode_group'), dict) and rg['episode_group'].get('id'):
+                    current_report_eg = rg['episode_group']
+                    break
+
+        return response({
+            'media_id': mid,
+            'title': str(title_data.get('name') or ''),
+            'observed_total': len(observed),
+            'observed_seasons': [{'season': s, 'count': len(eps)} for s, eps in sorted(obs_by_season.items())],
+            'override': override,
+            'auto_selected_id': auto_selected['id'] if auto_selected else None,
+            'effective_mode': 'group' if (current_report_eg or effective_eg) else 'default',
+            'effective_id': (current_report_eg or {}).get('id') if current_report_eg else (effective_eg['id'] if effective_eg else None),
+            'default': default_option,
+            'groups': group_options,
+        })
+
+    @guarded
+    def tv_episode_group_set(self, media_id: str, body: EpisodeGroupOverrideInput,
+                             user=Depends(get_current_active_superuser)):
+        actor(user)
+        mid = self._validate_tv_media_id(media_id)
+        scanner = getattr(self.plugin, 'scanner', None)
+        if scanner is None:
+            raise DomainError('STORAGE_UNAVAILABLE')
+        result = scanner.apply_episode_group_override(mid, body.mode, body.episode_group_id)
+        self._invalidate_catalog()
+        if body.mode == 'auto':
+            msg = '已恢复自动版本匹配并重算该剧缺口'
+        elif body.mode == 'default':
+            msg = '已锁定为 TMDB 默认版并重算该剧缺口'
+        else:
+            eg_name = (result.get('effective_episode_group') or {}).get('name') or body.episode_group_id
+            msg = f'已锁定剧集组「{eg_name}」并重算该剧缺口'
+        return response(result, 'OK', msg)
+
+    @guarded
+    def episode_group_overrides(self, user=Depends(get_current_active_superuser)):
+        actor(user)
+        active = self.store.get('state', 'active') or {}
+        cache = getattr(getattr(self.plugin, 'scanner', None), 'cache', None)
+        pres = cache.presentation_index() if cache else {}
+        by_media = {}
+        if active.get('generation'):
+            gen = active['generation']
+            if hasattr(self.store, 'records_with_prefixes'):
+                tv_groups = self.store.records_with_prefixes('groups:' + gen, ('tv:',))
+            else:
+                tv_groups = ((g.get('key', ''), g) for g in self.store.list_all('groups:' + gen) if g.get('key', '').startswith('tv:'))
+            for _, g in tv_groups:
+                parts = str(g.get('key') or '').split(':')
+                if len(parts) < 3:
+                    continue
+                mid = parts[1]
+                if mid not in by_media:
+                    first = (g.get('rows') or [{}])[0]
+                    by_media[mid] = {
+                        'title': g.get('title') or first.get('title') or '',
+                        'year': first.get('series_year') or _extract_year(g),
+                        'poster': g.get('poster'),
+                    }
+        items = []
+        for rec in self.store.list_all(OVERRIDE_NS):
+            if not isinstance(rec, dict) or not rec.get('media_id') or rec.get('mode') not in ('default', 'group'):
+                continue
+            mid = str(rec['media_id'])
+            meta = by_media.get(mid) or {}
+            p = pres.get(f'tv:{mid}') or {}
+            items.append({
+                'media_id': mid,
+                'mode': rec['mode'],
+                'episode_group_id': rec.get('episode_group_id'),
+                'episode_group_name': rec.get('episode_group_name') or '',
+                'title': meta.get('title') or rec.get('title') or f'TMDB {mid}',
+                'year': meta.get('year'),
+                'poster': meta.get('poster') or p.get('poster'),
+                'updated_at': rec.get('updated_at'),
+            })
+        items.sort(key=lambda x: x.get('updated_at') or '', reverse=True)
+        return response(items)
+
+    @guarded
+    def episode_group_override_delete(self, media_id: str, user=Depends(get_current_active_superuser)):
+        actor(user)
+        mid = self._validate_tv_media_id(media_id)
+        active = self.store.get('state', 'active')
+        scanner = getattr(self.plugin, 'scanner', None)
+        if active and active.get('generation') and scanner is not None:
+            result = scanner.apply_episode_group_override(mid, 'auto')
+            self._invalidate_catalog()
+            return response(result, 'OK', '已解除版本锁定并恢复自动匹配')
+        with self.store.transaction() as tx:
+            tx.remove(OVERRIDE_NS, mid)
+        self._invalidate_catalog()
+        return response({'media_id': mid, 'mode': 'auto', 'override': None}, 'OK', '已解除版本锁定')
 
     @guarded
     def subscriptions(self, user=Depends(get_current_active_superuser)):

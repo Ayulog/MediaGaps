@@ -15,6 +15,10 @@ from ..domain.gaps import report_units, summary
 from .ledger import utcnow
 from .polling import validate_page, enqueue_dirty, advance_watermark
 from .cache import MetadataCache
+from .episode_groups import (
+    OVERRIDE_NS, get_override, observed_tv_units,
+    default_conflict_and_baseline, select_episode_group,
+)
 from .recheck import TargetRecheck, topology, semantic
 
 
@@ -284,69 +288,197 @@ class ScanService:
         return merged
 
     def _observed_tv_units(self, items, emby_version=None):
-        emby_omission = supports_implicit_nonvirtual(emby_version)
-        limit = self._multi_ep_limit()
-        observed = set()
-        for it in items or ():
-            if not is_countable_episode(it, emby_omission):
-                continue
-            s, start = it.get('ParentIndexNumber'), it.get('IndexNumber')
-            end = it.get('IndexNumberEnd')
-            end = start if end is None else end
-            if any(type(n) is not int for n in (s, start, end)) or s < 1 or start < 1 or end < start or end - start + 1 > limit:
-                continue
-            for ep_no in range(start, end + 1):
-                observed.add((s, ep_no))
-        return observed
+        return observed_tv_units(items, emby_version=emby_version, multi_episode_limit=self._multi_ep_limit())
 
-    def _match_episode_group(self, media_id, title_data, items, emby_version=None, adapter=None):
-        """Return a uniquely matching TMDB episode group when default Aired seasons conflict with local numbering."""
-        if not self.config.get('use_episode_groups', True):
-            return None
-        observed = self._observed_tv_units(items, emby_version)
-        if not observed:
-            return None
-        tmdb_seasons = tmdb_season_numbers(title_data)
-        # Check if default TMDB numbering already covers observed seasons & episode counts cleanly
-        default_conflict = False
-        if tmdb_seasons is not None:
-            season_counts = {
-                s['season_number']: s.get('episode_count')
-                for s in (title_data or {}).get('seasons', [])
-                if isinstance(s, dict) and type(s.get('season_number')) is int
-            }
-            for s_num, ep_num in observed:
-                if s_num not in tmdb_seasons:
-                    default_conflict = True
-                    break
-                ep_cnt = season_counts.get(s_num)
-                if type(ep_cnt) is int and ep_cnt > 0 and ep_num > ep_cnt:
-                    default_conflict = True
-                    break
-        if not default_conflict:
-            return None
+    def _today(self):
+        return datetime.now(ZoneInfo(self.config['timezone'])).date()
+
+    def _load_episode_groups(self, media_id, title_data=None, adapter=None, force_refresh=False):
         cache_key = f'episode_groups:{media_id}'
-        groups = self.cache.get(cache_key)
+        groups = None if force_refresh else self.cache.get(cache_key)
         if groups is None and adapter is not None and hasattr(adapter, 'episode_groups'):
+            # If title_data explicitly reported empty episode_groups and not forcing refresh, avoid redundant upstream call.
+            if (not force_refresh and isinstance(title_data, dict)
+                    and 'episode_groups' in title_data and not title_data.get('episode_groups')):
+                return []
             try:
-                groups = adapter.episode_groups(media_id)
-                self.cache.put(cache_key, groups, 7 * 86400)
+                raw = adapter.episode_groups(media_id)
+                if isinstance(raw, list):
+                    groups = raw
+                    self.cache.put(cache_key, groups, 7 * 86400 if groups else 6 * 3600)
+                else:
+                    groups = []
             except Exception:
                 groups = []
+        return groups if isinstance(groups, list) else []
+
+    def _match_episode_group(self, media_id, title_data, items, emby_version=None, adapter=None):
+        """Return the effective TMDB episode group (manual lock or best auto-match), or None for TMDB default."""
+        override = get_override(self.store, media_id)
+        if override and override.get('mode') == 'default':
+            return None
+        use_eg = bool(self.config.get('use_episode_groups', True))
+        if not override and not use_eg:
+            return None
+        observed = self._observed_tv_units(items, emby_version)
+        if not override and not observed:
+            return None
+        if override and override.get('mode') == 'group':
+            groups = self._load_episode_groups(media_id, title_data=title_data, adapter=adapter)
+            return select_episode_group(
+                groups, observed, title_data, self._today(),
+                buffer_days=self.config.get('tv_buffer_days', 1),
+                override=override, use_episode_groups=True,
+            )
+        default_conflict, default_has_gaps, _, _ = default_conflict_and_baseline(observed, title_data)
+        if not default_conflict and not default_has_gaps:
+            return None
+        groups = self._load_episode_groups(media_id, title_data=title_data, adapter=adapter)
         if not groups:
             return None
-        matches = []
-        for grp in groups:
-            seasons_map = {int(k): v for k, v in (grp.get('seasons') or {}).items()}
-            valid_pairs = {
-                (s_no, ep['episode_number'])
-                for s_no, eps in seasons_map.items()
-                for ep in eps
-                if isinstance(ep, dict) and type(ep.get('episode_number')) is int
+        return select_episode_group(
+            groups, observed, title_data, self._today(),
+            buffer_days=self.config.get('tv_buffer_days', 1),
+            override=None, use_episode_groups=use_eg,
+        )
+
+    def apply_episode_group_override(self, media_id, mode, episode_group_id=None, title_hint=''):
+        """Persist or clear a manual TMDB version lock and rebuild only that TV series' groups in-place."""
+        media_id = str(media_id).strip()
+        if mode not in ('auto', 'default', 'group'):
+            raise DomainError('INVALID_TARGET', '无效的版本模式')
+        if mode == 'group' and not str(episode_group_id or '').strip():
+            raise DomainError('INVALID_TARGET', '请选择要锁定的 TMDB 剧集组')
+        active = self.store.get('state', 'active')
+        if not active or not active.get('generation'):
+            raise DomainError('REPORT_REQUIRED')
+        gen = active['generation']
+        inv_gen = active.get('inventory_generation', gen)
+        title_key = f'themoviedb:tv:{media_id}'
+        adapter = self.metadata_factory()
+
+        # Ensure series title metadata is available
+        title_rec = self.cache.get_record('title:' + title_key) or {}
+        title_data = title_rec.get('value') if isinstance(title_rec, dict) else None
+        if not isinstance(title_data, dict) or not isinstance(title_data.get('seasons'), list):
+            title_data = adapter.title('tv', media_id)
+            self.cache.put('title:' + title_key, title_data, 24 * 3600)
+
+        eg_list = self._load_episode_groups(media_id, title_data=title_data, adapter=adapter, force_refresh=(mode == 'group'))
+        chosen_name = ''
+        if mode == 'group':
+            target_eg_id = str(episode_group_id).strip()
+            matched_grp = next((g for g in eg_list if str(g.get('id')) == target_eg_id), None)
+            if not matched_grp:
+                raise DomainError('NOT_FOUND', '未在 TMDB 中找到指定的剧集组')
+            chosen_name = str(matched_grp.get('name') or '')
+            override_doc = {
+                'media_id': media_id,
+                'mode': 'group',
+                'episode_group_id': target_eg_id,
+                'episode_group_name': chosen_name,
+                'title': str(title_data.get('name') or title_hint or ''),
+                'updated_at': utcnow(),
             }
-            if observed.issubset(valid_pairs):
-                matches.append({'id': grp.get('id'), 'name': grp.get('name', ''), 'seasons': seasons_map})
-        return matches[0] if len(matches) == 1 else None
+            with self.store.transaction() as tx:
+                tx.put(OVERRIDE_NS, media_id, override_doc)
+        elif mode == 'default':
+            override_doc = {
+                'media_id': media_id,
+                'mode': 'default',
+                'episode_group_id': None,
+                'episode_group_name': '',
+                'title': str(title_data.get('name') or title_hint or ''),
+                'updated_at': utcnow(),
+            }
+            with self.store.transaction() as tx:
+                tx.put(OVERRIDE_NS, media_id, override_doc)
+        else:
+            override_doc = None
+            with self.store.transaction() as tx:
+                tx.remove(OVERRIDE_NS, media_id)
+
+        # Rebuild only this TV series' groups in the active generation.
+        verified = active.get('coverage') == 'complete' and bool(active.get('negative_evidence'))
+        sub_task = {
+            'id': 'eg-override-' + media_id,
+            'kind': 'target_refresh' if verified else 'baseline',
+            'generation': gen,
+            'inventory_generation': inv_gen,
+            'server': dict(active.get('server') or {}),
+            'libraries': list(active.get('libraries') or []),
+            'uncertain_types': list(active.get('uncertain_types') or []),
+            'hard_uncertain_types': list(active.get('hard_uncertain_types') or []),
+            'unidentified_years': {k: list(v) for k, v in (active.get('unidentified_years') or {}).items()},
+            'negative_evidence': active.get('negative_evidence'),
+            'metadata_queue': [],
+            'metadata_enqueued': {},
+            'metadata_warnings': [],
+            'errors': [],
+        }
+        existing_groups = self._groups_for_title(gen, title_key)
+        historical = all(g.get('historical') for g in existing_groups.values()) if existing_groups else (
+            self.store.get('title_items:' + inv_gen, title_key) is None
+        )
+        work_title = {'kind': 'title', 'key': title_key, 'historical': historical, 'force_refresh': False}
+        self._metadata(sub_task, work_title, adapter, allow_collection_enqueue=False)
+        for sub_work in list(sub_task.get('metadata_queue') or ()):
+            self._metadata(sub_task, sub_work, adapter, allow_collection_enqueue=False)
+
+        # Remove any stale season keys for this series that were NOT produced by the new version
+        title_items = (self.store.get('title_items:' + inv_gen, title_key, {'items': []}) or {}).get('items') or ()
+        server_ver = (active.get('server') or {}).get('version')
+        effective_eg = self._match_episode_group(media_id, title_data, title_items, server_ver, adapter=adapter)
+        if effective_eg:
+            keep_seasons = set(effective_eg['seasons'].keys())
+        else:
+            keep_seasons = {
+                s['season_number'] for s in (title_data.get('seasons') or [])
+                if isinstance(s, dict) and type(s.get('season_number')) is int and s['season_number'] >= 1
+            }
+        if self.config.get('include_specials'):
+            keep_seasons.add(0)
+        keep_keys = {f'tv:{media_id}:{s}' for s in keep_seasons}
+        prefix = f'tv:{media_id}:'
+        if hasattr(self.store, 'records_with_prefixes'):
+            cur_keys = [gk for gk, _ in self.store.records_with_prefixes('groups:' + gen, (prefix,))]
+        else:
+            cur_keys = [gk for gk in self.store.keys('groups:' + gen) if gk.startswith(prefix)]
+        stale_keys = [gk for gk in cur_keys if gk not in keep_keys]
+
+        mismatch_diags = self._season_mismatch_diagnostics(inv_gen, server_ver)
+        with self.store.transaction() as tx:
+            current = tx.get('state', 'active')
+            if not current or current.get('generation') != gen:
+                raise DomainError('STALE_REPORT')
+            for gk in stale_keys:
+                tx.remove('groups:' + gen, gk)
+            all_groups = tx.list_all('groups:' + gen)
+            report_rows = [row for g in all_groups if not g.get('historical') for row in g.get('rows', [])]
+            report_summary = summary(report_rows, bool(current.get('metadata_complete')),
+                                     current.get('coverage') == 'complete')
+            new_rev = int(current.get('catalog_revision', 0)) + 1
+            tx.put('state', 'active', dict(
+                current,
+                observed_at=utcnow(),
+                catalog_revision=new_rev,
+                summary=report_summary,
+            ))
+            existing_diags = (tx.get('diagnostics', gen, {'items': []}) or {}).get('items', [])
+            cleaned_diags = [d for d in existing_diags if not (isinstance(d, dict) and d.get('code') == 'SEASON_NOT_IN_TMDB')]
+            tx.put('diagnostics', gen, {'items': self._merge_diagnostics(cleaned_diags, mismatch_diags)})
+
+        return {
+            'media_id': media_id,
+            'mode': mode,
+            'override': override_doc,
+            'effective_episode_group': (
+                {'id': effective_eg['id'], 'name': effective_eg['name'], 'type': effective_eg.get('type'),
+                 'locked': bool(effective_eg.get('locked'))}
+                if effective_eg else None
+            ),
+            'catalog_revision': new_rev,
+        }
 
     def _season_mismatch_diagnostics(self, inv_gen, emby_version=None):
         if not inv_gen:
@@ -487,21 +619,27 @@ class ScanService:
             else:
                 need_title = key not in old_titles or key in dirty or bool(new_seasons) or not fresh('title:' + key)
                 force_title = bool(new_seasons and key in old_titles)
+            override = get_override(self.store, media_id) if media_type == 'tv' else None
+            override_group_active = bool(override and override.get('mode') == 'group')
+            override_default_active = bool(override and override.get('mode') == 'default')
             if media_type == 'tv' and key in old_eg_titles:
-                if not use_eg:
+                if (not use_eg and not override_group_active) or override_default_active:
                     need_title = True
                     for old_s in old_set:
                         if type(old_s) is int and old_s >= 1 and (tmdb_seasons is None or old_s not in tmdb_seasons):
                             task.setdefault('superseded_groups', []).append(f'tv:{media_id}:{old_s}')
                 elif need_title or bool(unexpected_units) or not fresh(f'episode_groups:{media_id}'):
                     need_title = True
-            elif media_type == 'tv' and use_eg and default_conflict and (bool(unexpected_units) or not fresh(f'episode_groups:{media_id}')):
+            elif media_type == 'tv' and (override_group_active or (use_eg and not override_default_active and (
+                    (default_conflict and (bool(unexpected_units) or not fresh(f'episode_groups:{media_id}')))
+                    or (bool(title.get('episode_groups')) and not fresh(f'episode_groups:{media_id}'))
+            ))):
                 need_title = True
             if need_title:
                 add({'kind': 'title', 'key': key, 'historical': historical, 'force_refresh': force_title})
             if media_type != 'tv':
                 continue
-            if use_eg and key in old_eg_titles:
+            if (use_eg or override_group_active) and not override_default_active and key in old_eg_titles:
                 if self.config['include_specials'] and (0 in old_set or (tmdb_seasons is not None and 0 in tmdb_seasons)):
                     info0 = season_info.get((key, 0)) or {
                         'title': title.get('name') or inventory.titles.get(key, {}).get('title', ''),
@@ -1449,7 +1587,12 @@ class ScanService:
                             'kind': 'season', 'id': media_id, 'season': s_num,
                             'title': data.get('name', ''), 'original_title': orig,
                             'poster': data.get('poster_path'), 'historical': work.get('historical', False),
-                            'episode_group': {'id': matched_eg['id'], 'name': matched_eg['name']},
+                            'episode_group': {
+                                'id': matched_eg['id'],
+                                'name': matched_eg['name'],
+                                'type': matched_eg.get('type'),
+                                'locked': bool(matched_eg.get('locked')),
+                            },
                         }
                         self._group(task, f'tv:{media_id}:{s_num}', data.get('name', ''), data.get('poster_path'),
                                     expected, season_work)
@@ -1481,18 +1624,40 @@ class ScanService:
                             'poster': data.get('poster_path'), 'historical': work.get('historical', False),
                             'force_refresh': work.get('force_refresh', False)})
                 else:
+                    default_seasons = set()
                     for season in data['seasons']:
                         n = season.get('season_number')
                         if type(n) is not int or n < 0:
                             raise DomainError('NUMBERING_SUSPECT')
                         if n == 0 and not self.config['include_specials']:
                             continue
+                        default_seasons.add(n)
                         self._enqueue_metadata(task, {'kind': 'season', 'id': media_id, 'season': n,
                             'title': data.get('name', ''),
                             'original_title': data.get('original_name') or data.get('original_title'),
                             'poster': data.get('poster_path'),
                             'historical': work.get('historical', False),
                             'force_refresh': work.get('force_refresh', False)})
+                    # Purge stale non-default seasons if series switched back from an episode group
+                    prefix = f'tv:{media_id}:'
+                    keep_keys = {f'tv:{media_id}:{s}' for s in default_seasons}
+                    if hasattr(self.store, 'records_with_prefixes'):
+                        cur_keys = [gk for gk, _ in self.store.records_with_prefixes('groups:' + generation, (prefix,))]
+                        src_keys = ([gk for gk, _ in self.store.records_with_prefixes('groups:' + task['source_generation'], (prefix,))]
+                                    if task.get('source_generation') else [])
+                    else:
+                        cur_keys = [gk for gk in self.store.keys('groups:' + generation) if gk.startswith(prefix)]
+                        src_keys = ([gk for gk in self.store.keys('groups:' + task['source_generation']) if gk.startswith(prefix)]
+                                    if task.get('source_generation') else [])
+                    stale_cur = [gk for gk in cur_keys if gk not in keep_keys]
+                    if stale_cur:
+                        with self.store.transaction() as tx:
+                            for gk in stale_cur:
+                                tx.remove('groups:' + generation, gk)
+                    if task['kind'] == 'target_refresh':
+                        for gk in src_keys:
+                            if gk not in keep_keys and gk not in task.get('refreshed_groups', ()):
+                                task.setdefault('refreshed_groups', []).append(gk)
         elif work['kind'] == 'collection':
             cache_key = 'collection:' + str(work['id'])
             data = self._metadata_value(work, cache_key, 7 * 86400,
@@ -1592,7 +1757,7 @@ class ScanService:
         mismatch_titles = set()
         eg_seasons = None
         if work.get('episode_group'):
-            eg_rec = self.cache.get(f"episode_groups:{work.get('id')}") or []
+            eg_rec = (self.cache.get_record(f"episode_groups:{work.get('id')}") or {}).get('value') or []
             eg_match = next((g for g in eg_rec if str(g.get('id')) == str(work['episode_group'].get('id'))), None)
             if eg_match:
                 eg_seasons = {int(k) for k in (eg_match.get('seasons') or {}).keys()}

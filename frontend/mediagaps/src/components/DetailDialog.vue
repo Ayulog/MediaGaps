@@ -4,7 +4,7 @@ import PosterImage from '../PosterImage'
 import type { PosterSettings } from '../presentation'
 import { singleMovieCard, targetFromMovie, type CatalogItem } from '../catalog'
 import {
-  LABELS, ratingLabel, seasonLabel, missingText, diagnosticSummary,
+  LABELS, ratingLabel, seasonLabel, missingText, diagnosticSummary, episodeGroupBadge,
   subscriptionStateLabel, subscriptionRangeText, isSubscriptionActiveState,
 } from '../formatters'
 
@@ -12,6 +12,10 @@ const props = defineProps<{
   detail: { kind: 'movie' | 'tvgroup' | 'tv'; card: CatalogItem; group?: any } | null
   detailMovies: CatalogItem[]
   detailRows: CatalogItem[]
+  includeUpcoming?: boolean
+  episodeGroupsInfo?: any
+  episodeGroupsLoading?: boolean
+  episodeGroupSaving?: boolean
   posterConfig?: PosterSettings
   loading: boolean
   mutationsReady: boolean
@@ -33,11 +37,14 @@ const emit = defineEmits<{
   (e: 'ignore-episode', row: CatalogItem): void
   (e: 'open-season', season: CatalogItem): void
   (e: 'load-versions', row: CatalogItem): void
+  (e: 'load-episode-groups', mediaId: string, refresh?: boolean): void
+  (e: 'select-episode-group', mediaId: string, mode: 'auto' | 'default' | 'group', episodeGroupId?: string | null): void
 }>()
 
 const dialogEl = ref<HTMLDialogElement | null>(null)
 const detailMovieSelection = ref<string[]>([])
 const episodeFilter = ref<'all' | 'missing' | 'unverified' | 'future' | 'owned'>('all')
+const versionPanelOpen = ref(false)
 
 const isBusy = (key: string) => props.busyKeys.has(key)
 
@@ -45,10 +52,17 @@ watch(() => props.detail, async (value, prev) => {
   if (value?.card?.key !== prev?.card?.key || value?.kind !== prev?.kind) {
     detailMovieSelection.value = []
     episodeFilter.value = 'all'
+    if (value?.card?.media_id !== prev?.card?.media_id) {
+      versionPanelOpen.value = false
+    }
   }
   await nextTick()
   if (value && dialogEl.value && !dialogEl.value.open) dialogEl.value.showModal()
   if (!value && dialogEl.value?.open) dialogEl.value.close()
+})
+
+watch(() => props.includeUpcoming, (val) => {
+  if (!val && episodeFilter.value === 'future') episodeFilter.value = 'all'
 })
 
 function onBackdropClick(event: MouseEvent) {
@@ -56,6 +70,30 @@ function onBackdropClick(event: MouseEvent) {
 }
 
 const subscriptions = computed<CatalogItem[]>(() => props.detail?.card?.subscriptions || [])
+const isTvDetail = computed(() => props.detail?.kind === 'tvgroup' || props.detail?.kind === 'tv')
+const tvMediaId = computed(() => isTvDetail.value ? String(props.detail?.card?.media_id || '') : '')
+const currentEgBadge = computed(() => props.detail?.card ? episodeGroupBadge(props.detail.card) : null)
+
+function toggleVersionPanel() {
+  versionPanelOpen.value = !versionPanelOpen.value
+  if (versionPanelOpen.value && tvMediaId.value) {
+    if (!props.episodeGroupsInfo || String(props.episodeGroupsInfo.media_id) !== tvMediaId.value) {
+      emit('load-episode-groups', tvMediaId.value, false)
+    }
+  }
+}
+
+function seasonBreakdownText(seasons: Array<{ season: number; episodes: number; owned: number; missing: number }>): string {
+  if (!Array.isArray(seasons) || !seasons.length) return '无常规季'
+  return seasons.slice(0, 8).map(s => `S${String(s.season).padStart(2, '0')} ${s.owned}/${s.episodes}`).join(' · ')
+    + (seasons.length > 8 ? ` 等 ${seasons.length} 季` : '')
+}
+
+const visibleDetailMovies = computed(() => {
+  const list = props.detailMovies || []
+  if (props.includeUpcoming) return list
+  return list.filter(m => m.eligibility !== 'future' || m.inventory_state === 'owned')
+})
 
 function toggleDetailMovie(key: string) {
   detailMovieSelection.value = detailMovieSelection.value.includes(key)
@@ -65,11 +103,12 @@ function toggleDetailMovie(key: string) {
 
 function submitSelectedMovies(upgrade: boolean) {
   const card = props.detail?.card
-  const movies = card?.movies || []
+  const movies = visibleDetailMovies.value
   const selected = movies.filter((movie: any) => detailMovieSelection.value.includes(movie.key))
   const keys = new Set(selected.map((movie: CatalogItem) => String(movie.media_id)))
+  const baseTargets = card?.actionable_targets || []
   const targets = !upgrade
-    ? (card?.actionable_targets || []).filter((target: CatalogItem) => keys.has(String(target.media_id)))
+    ? baseTargets.filter((target: CatalogItem) => keys.has(String(target.media_id)))
     : selected.filter((movie: CatalogItem) => movie.inventory_state === 'owned' && !movie.ignored).map(targetFromMovie)
   emit('batch-movies', targets, upgrade)
 }
@@ -83,8 +122,14 @@ function matchesEpisodeFilter(row: CatalogItem, filter: string): boolean {
   return true
 }
 
-const episodeCounts = computed(() => {
+const visibleDetailRows = computed(() => {
   const rows = props.detailRows || []
+  if (props.includeUpcoming) return rows
+  return rows.filter(r => r.eligibility !== 'future' || r.inventory_state === 'owned')
+})
+
+const episodeCounts = computed(() => {
+  const rows = visibleDetailRows.value
   return {
     all: rows.length,
     missing: rows.filter(r => matchesEpisodeFilter(r, 'missing')).length,
@@ -94,15 +139,19 @@ const episodeCounts = computed(() => {
   }
 })
 
-const filteredEpisodes = computed(() => (props.detailRows || []).filter(row => matchesEpisodeFilter(row, episodeFilter.value)))
+const filteredEpisodes = computed(() => visibleDetailRows.value.filter(row => matchesEpisodeFilter(row, episodeFilter.value)))
 
-const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverified' | 'future' | 'owned', string]> = [
+const allEpisodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverified' | 'future' | 'owned', string]> = [
   ['all', '全部'],
   ['missing', '缺失'],
   ['unverified', '待核实'],
   ['future', '未播'],
   ['owned', '已拥有'],
 ]
+
+const episodeFilterLabels = computed(() =>
+  props.includeUpcoming ? allEpisodeFilterLabels : allEpisodeFilterLabels.filter(([key]) => key !== 'future'),
+)
 </script>
 
 <template>
@@ -117,6 +166,104 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
         </div>
         <button type="button" @click="emit('close')">关闭</button>
       </div>
+
+      <section v-if="isTvDetail && tvMediaId" class="mg-eg-box" aria-label="TMDB 版本与剧集组">
+        <div class="mg-eg-head">
+          <div class="mg-eg-summary">
+            <span class="mg-muted">TMDB 版本：</span>
+            <b>{{ currentEgBadge ? currentEgBadge.text : 'TMDB 默认版（播出顺序）' }}</b>
+            <span class="mg-badge" :class="currentEgBadge?.locked ? 'mg-badge-amber' : 'mg-badge-neutral'">
+              {{ currentEgBadge?.locked ? '手动锁定' : '自动匹配' }}
+            </span>
+          </div>
+          <div class="mg-eg-head-actions">
+            <button
+              v-if="currentEgBadge?.locked"
+              type="button"
+              class="mg-small"
+              :disabled="!mutationsReady || episodeGroupSaving"
+              @click="emit('select-episode-group', tvMediaId, 'auto', null)"
+            >恢复自动</button>
+            <button
+              type="button"
+              class="mg-small"
+              :disabled="!mutationsReady || episodeGroupSaving"
+              @click="toggleVersionPanel"
+            >{{ versionPanelOpen ? '收起版本列表' : '切换 TMDB 版本' }}</button>
+          </div>
+        </div>
+
+        <div v-if="versionPanelOpen" class="mg-eg-panel">
+          <div class="mg-eg-panel-bar">
+            <small v-if="episodeGroupsInfo && String(episodeGroupsInfo.media_id) === tvMediaId" class="mg-muted">
+              Emby 本地：
+              <template v-if="(episodeGroupsInfo.observed_seasons || []).length">
+                {{ episodeGroupsInfo.observed_seasons.map((s: any) => `S${String(s.season).padStart(2, '0')}(${s.count}集)`).join(' · ') }}
+              </template>
+              <template v-else>暂无正片集</template>
+            </small>
+            <span class="mg-spacer"></span>
+            <button
+              type="button"
+              class="mg-small"
+              :disabled="episodeGroupsLoading || episodeGroupSaving"
+              @click="emit('load-episode-groups', tvMediaId, true)"
+            >{{ episodeGroupsLoading ? '读取中…' : '刷新剧集组' }}</button>
+          </div>
+
+          <p v-if="episodeGroupsLoading && (!episodeGroupsInfo || String(episodeGroupsInfo.media_id) !== tvMediaId)" class="mg-muted">
+            正在读取 TMDB 可用版本与剧集组…
+          </p>
+          <div v-else-if="episodeGroupsInfo && String(episodeGroupsInfo.media_id) === tvMediaId" class="mg-eg-options">
+            <article
+              v-for="opt in [episodeGroupsInfo.default, ...(episodeGroupsInfo.groups || [])]"
+              :key="opt.id || 'default'"
+              class="mg-eg-option"
+              :class="{
+                'is-active': (opt.mode === 'default' && episodeGroupsInfo.effective_mode === 'default')
+                  || (opt.mode === 'group' && episodeGroupsInfo.effective_id === opt.id)
+              }"
+            >
+              <div class="mg-eg-option-main">
+                <div class="mg-eg-option-title">
+                  <b>{{ opt.name }}</b>
+                  <span class="mg-badge mg-badge-neutral">{{ opt.type_label }}</span>
+                  <span v-if="opt.fully_satisfied" class="mg-badge mg-badge-green">已完全满足 (0 缺口)</span>
+                  <span v-else-if="opt.fits" class="mg-badge mg-badge-neutral">缺 {{ opt.eligible_missing }} 集</span>
+                  <span v-else class="mg-badge mg-badge-amber">本地有 {{ opt.extra_count }} 集超出</span>
+                  <span
+                    v-if="(opt.mode === 'default' && !episodeGroupsInfo.auto_selected_id) || (opt.mode === 'group' && episodeGroupsInfo.auto_selected_id === opt.id)"
+                    class="mg-badge mg-badge-green"
+                  >自动推荐</span>
+                </div>
+                <small class="mg-muted">
+                  {{ opt.season_count }} 季 / 共 {{ opt.total_episodes }} 集 · {{ seasonBreakdownText(opt.seasons) }}
+                </small>
+              </div>
+              <button
+                type="button"
+                class="mg-small"
+                :class="{
+                  'mg-primary': !((opt.mode === 'default' && episodeGroupsInfo.effective_mode === 'default' && episodeGroupsInfo.override?.mode === 'default')
+                    || (opt.mode === 'group' && episodeGroupsInfo.effective_id === opt.id && episodeGroupsInfo.override?.episode_group_id === opt.id))
+                }"
+                :disabled="!mutationsReady || episodeGroupSaving"
+                @click="emit('select-episode-group', tvMediaId, opt.mode, opt.id)"
+              >
+                {{
+                  (opt.mode === 'default' && episodeGroupsInfo.override?.mode === 'default')
+                    || (opt.mode === 'group' && episodeGroupsInfo.override?.episode_group_id === opt.id)
+                    ? '已锁定'
+                    : '锁定此版本'
+                }}
+              </button>
+            </article>
+            <p v-if="!(episodeGroupsInfo.groups || []).length" class="mg-muted">
+              TMDB 上暂未提供此剧的其他剧集组。
+            </p>
+          </div>
+        </div>
+      </section>
 
       <section v-if="subscriptions.length" class="mg-sub-box" aria-label="已匹配的 MoviePilot 订阅">
         <h4>已匹配的 MoviePilot 订阅 ({{ subscriptions.length }})</h4>
@@ -138,7 +285,7 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
       <template v-if="detail.kind === 'movie'">
         <p class="mg-muted">选择电影后可以直接订阅，或交给 MoviePilot 原生搜索/详情。</p>
         <div class="mg-detail-movies">
-          <article v-for="movie in detailMovies" :key="movie.key" class="mg-detail-movie">
+          <article v-for="movie in visibleDetailMovies" :key="movie.key" class="mg-detail-movie">
             <label class="mg-check"><input type="checkbox" :checked="detailMovieSelection.includes(movie.key)" @change="toggleDetailMovie(movie.key)"></label>
             <PosterImage :value="movie.poster" :settings="posterConfig" />
             <div class="mg-detail-movie-main">
@@ -151,12 +298,12 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
             </div>
             <div class="mg-card-actions">
               <button
-                v-if="movie.inventory_state !== 'owned' && movie.eligibility === 'eligible' && !movie.ignored"
+                v-if="movie.inventory_state !== 'owned' && (movie.eligibility === 'eligible' || (includeUpcoming && movie.eligibility === 'future')) && !movie.ignored"
                 type="button"
                 :disabled="!mutationsReady || batchBusy"
                 class="mg-small mg-primary"
                 @click.stop="emit('quick-movie', targetFromMovie(movie))"
-              >一键订阅</button>
+              >{{ movie.eligibility === 'future' ? '预订阅' : '一键订阅' }}</button>
               <button type="button" :disabled="!mutationsReady || isBusy(movie.key) || batchBusy" class="mg-small" @click.stop="emit('native-subscribe', singleMovieCard(movie))">MP 订阅</button>
               <button type="button" class="mg-small" @click.stop="emit('mp-search', singleMovieCard(movie))">MP 搜索</button>
               <button type="button" class="mg-small" @click.stop="emit('mp-detail', singleMovieCard(movie))">MP 详情</button>
@@ -165,7 +312,7 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
           </article>
         </div>
         <div class="mg-dialog-actions">
-          <button type="button" @click="detailMovieSelection = (detail.card.movies || []).map((movie: any) => movie.key)">全选电影</button>
+          <button type="button" @click="detailMovieSelection = visibleDetailMovies.map((movie: any) => movie.key)">全选电影</button>
           <button type="button" class="mg-primary" :disabled="loading || batchBusy || !mutationsReady || !detailMovieSelection.length" @click="submitSelectedMovies(false)">批量补缺选中项</button>
           <button type="button" :disabled="loading || batchBusy || !mutationsReady || !detailMovieSelection.length" @click="submitSelectedMovies(true)">批量洗版选中项</button>
           <button type="button" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('refresh-group', detail.card)">{{ isBusy(detail.card.key) ? '复核中…' : '复核入库' }}</button>
@@ -275,7 +422,8 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
 .mg-dialog-body > .mg-detail-movies,
 .mg-dialog-body > .mg-episode-list,
 .mg-dialog-body > .mg-episode-filters,
-.mg-dialog-body > .mg-sub-box { margin-left: 18px; margin-right: 18px; }
+.mg-dialog-body > .mg-sub-box,
+.mg-dialog-body > .mg-eg-box { margin-left: 18px; margin-right: 18px; }
 .mg-dialog-body > p { margin-top: 12px; }
 .mg-scope-note { color: var(--mg-muted); font-size: 12px; line-height: 1.5; }
 .mg-dialog-actions, .mg-card-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -284,6 +432,23 @@ const episodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverifi
   margin-top: 12px; padding: 10px 12px; border: 1px solid var(--mg-border);
   border-radius: 10px; background: var(--mg-raised);
 }
+.mg-eg-box {
+  margin-top: 12px; padding: 10px 12px; border: 1px solid var(--mg-border);
+  border-radius: 10px; background: var(--mg-raised);
+}
+.mg-eg-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.mg-eg-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mg-eg-head-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.mg-eg-panel { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--mg-border); }
+.mg-eg-panel-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.mg-eg-options { display: flex; flex-direction: column; gap: 7px; }
+.mg-eg-option {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 9px 10px; border: 1px solid var(--mg-border); border-radius: 9px; background: var(--mg-surface);
+}
+.mg-eg-option.is-active { border-color: var(--mg-accent); background: var(--mg-accent-soft); }
+.mg-eg-option-main { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 220px; }
+.mg-eg-option-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .mg-sub-box h4 { margin: 0 0 8px; font-size: 13px; color: var(--mg-text); }
 .mg-sub-list { display: flex; flex-direction: column; gap: 6px; }
 .mg-sub-row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12px; }
