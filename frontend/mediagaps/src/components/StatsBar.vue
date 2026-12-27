@@ -65,6 +65,12 @@ function onClick(status: string) {
 .mg-stat-card.is-active span { color: var(--mg-accent); font-weight: 700; }
 .mg-stat-card strong { display: block; margin-top: 3px; font-size: 22px; color: var(--mg-text); }
 @media (max-width: 900px) { .mg-stats { grid-template-columns: repeat(4, minmax(90px, 1fr)); } }
-@media (max-width: 760px) { .mg-stats { grid-template-columns: repeat(3, 1fr); } }
-@media (max-width: 430px) { .mg-stats { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 760px) {
+  .mg-stats {
+    display: flex; gap: 6px; padding: 1px; margin-bottom: 4px;
+    overflow-x: auto; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  }
+  .mg-stat-card { flex: 1 0 72px; padding: 5px 10px; min-height: 54px; scroll-snap-align: start; }
+  .mg-stat-card strong { font-size: 17px; line-height: 1.15; margin-top: 2px; }
+}
 </style>

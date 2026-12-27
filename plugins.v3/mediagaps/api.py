@@ -52,7 +52,54 @@ ERROR_MESSAGES = {
     'STORAGE_UNAVAILABLE': 'Emby 适配器当前不可用',
     'IDENTITY_CONFLICT': '条目的外部身份（IMDb / TVDB）映射到不同 TMDB ID，请在 Emby 中核对修正',
     'IDENTITY_CONVERSION_FAILED': '外部身份转换 TMDB 失败，请稍后重试或在 Emby 中补全 TMDB ID',
+    'STORAGE_RATE_LIMITED': '网盘存储当前处于风控冷却期，请稍后重试',
+    'STORAGE_QUERY_FAILED': '查询网盘存储失败，请检查 MoviePilot 存储配置与网络',
+    'SYNC_CONFIG_INCOMPLETE': '存储同步配置不完整，请在设置中补全 CMS 地址账号或 STRM 映射模板',
+    'CMS_AUTH_FAILED': 'CMS 登录认证失败，请检查 CMS 地址、用户名和密码',
+    'CMS_SQL_FAILED': 'CMS 接口执行失败，请检查 CMS 版本与运行状态',
+    'CMS_SYNC_TRIGGER_FAILED': '触发 CMS 增量消费失败，请检查 CMS 连接与 Token',
 }
+
+
+def _is_storage_present(row):
+    if not isinstance(row, dict):
+        return False
+    if row.get('storage_state') == 'present':
+        return True
+    codes = row.get('diagnostic_codes') or ()
+    return 'STORAGE_PRESENT_PENDING_SYNC' in codes or 'STORAGE_SYNC_TIMEOUT' in codes
+
+
+def _storage_sync_state_for_row(row):
+    if not _is_storage_present(row):
+        return None
+    codes = row.get('diagnostic_codes') or ()
+    ev = row.get('storage_evidence') or {}
+    if 'STORAGE_SYNC_TIMEOUT' in codes or ev.get('sync_status') == 'timeout':
+        return 'timeout'
+    return 'pending'
+
+
+def _format_refresh_message(result, *, manual_sync=False):
+    patched = int(result.get('patched') or 0)
+    found = int(result.get('storage_found') or 0)
+    synced = int(result.get('storage_synced') or 0)
+    details = result.get('sync_details') or []
+    first_err = next((d.get('error') for d in details if isinstance(d, dict) and d.get('error')), None)
+    if patched and not found:
+        return f'已复核入库并更新 {patched} 项为已拥有'
+    if found:
+        if first_err:
+            return f'已在网盘核实 {found} 项，但触发同步失败：{first_err}'
+        if synced:
+            mode = details[0].get('mode') if details and isinstance(details[0], dict) else ''
+            mode_label = 'CMS 原生补投递' if mode == 'cms_native' else ('本地 STRM 补写' if mode == 'local_strm' else '同步通知')
+            prefix = f'Emby 已入库 {patched} 项；另' if patched else ''
+            return f'{prefix}已在网盘核实 {found} 项，已通过{mode_label}触发同步入库，稍后将自动复核'
+        return f'已在网盘核实 {found} 项存在，已标记为存储已有·待同步入库'
+    if manual_sync:
+        return 'Emby 与网盘存储均未发现可同步的缺失文件'
+    return '暂未在 Emby 中发现新入库副本'
 
 
 def response(result=None, code='OK', message='', success=True):
@@ -247,9 +294,11 @@ class API:
             ('GET', 'reports/validation', self.report_validation),
             ('GET', 'reports/groups/{key}', self.group),
             ('POST', 'groups/{key}/refresh', self.refresh_group),
+            ('POST', 'groups/{key}/storage-sync', self.storage_sync_group),
             ('GET', 'units/{key}/evidence', self.evidence),
             ('GET', 'units/{key}/versions', self.versions),
             ('POST', 'units/{key}/refresh', self.refresh_unit),
+            ('POST', 'units/{key}/storage-sync', self.storage_sync_unit),
             ('POST', 'scans', self.scan),
             ('GET', 'scans', self.scans),
             ('GET', 'scans/{record_id}', self.scan_get),
@@ -562,20 +611,21 @@ class API:
 
     def _catalog_result(self, client_etag=None):
         started = time.perf_counter()
+        scope_id = self.plugin.context.get('scope_id')
         active = self.store.get('state', 'active')
         if not active:
-            return {'generation': None, 'report': None, 'summary': {}, 'items': [], 'libraries': [], 'coverage': None, 'etag': None}
+            return {'scope_id': scope_id, 'generation': None, 'report': None, 'summary': {}, 'items': [], 'libraries': [], 'coverage': None, 'etag': None}
         coverage = getattr(self.plugin, 'coverage', None)
         ttl = self.plugin.config.get('mp_overlay_ttl_seconds', 60)
         if coverage:
             coverage._load(ttl)
         catalog_rev = int(active.get('catalog_revision', 0))
-        key = ('catalog-v8', self.plugin.context.get('scope_id'), active.get('generation'),
+        key = ('catalog-v9', scope_id, active.get('generation'),
                catalog_rev, self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         etag = digest(list(key))[:24]
         if client_etag and client_etag == etag:
             return {
-                'unchanged': True, 'etag': etag, 'generation': active.get('generation'),
+                'unchanged': True, 'scope_id': scope_id, 'etag': etag, 'generation': active.get('generation'),
                 'coverage': coverage.info(ttl) if coverage else None,
             }
         cached = getattr(self.plugin, '_catalog_cache', None)
@@ -588,7 +638,7 @@ class API:
                 self.plugin._catalog_cache = cached
                 source = 'persisted'
         if cached and cached[0] == key:
-            result = dict(cached[1])
+            result = dict(cached[1], scope_id=scope_id)
             result['etag'] = etag
             result['coverage'] = coverage.info(ttl) if coverage else result.get('coverage')
             result['cache'] = dict(result.get('cache') or {}, source=source, stale=False)
@@ -682,7 +732,18 @@ class API:
                 if not r.get('ignored')
                 and r.get('eligibility') == 'eligible'
                 and r.get('inventory_state') in ('missing', 'unverified')
+                and not _is_storage_present(r)
             ]
+            storage_pending_rows = [
+                r for r in rows
+                if not r.get('ignored')
+                and r.get('eligibility') == 'eligible'
+                and _is_storage_present(r)
+            ]
+            storage_sync_state = (
+                'timeout' if any(_storage_sync_state_for_row(r) == 'timeout' for r in storage_pending_rows)
+                else ('pending' if storage_pending_rows else None)
+            )
             future_uncovered_rows = [
                 r for r in rows
                 if not r.get('ignored')
@@ -722,6 +783,7 @@ class API:
                     if not r.get('ignored')
                     and r.get('eligibility') == 'eligible'
                     and r.get('inventory_state') in ('missing', 'unverified')
+                    and not _is_storage_present(r)
                     and not _row_covered(r)
                 ]
                 future_actionable_targets = [
@@ -780,7 +842,14 @@ class API:
                     and not r.get('ignored')
                     and r.get('eligibility') == 'eligible'
                     and r.get('inventory_state') == 'unverified'
+                    and not _is_storage_present(r)
                 ],
+                'storage_pending_count': len(storage_pending_rows),
+                'storage_pending_episodes': [
+                    r['episode'] for r in storage_pending_rows
+                    if r.get('episode') is not None
+                ],
+                'storage_sync_state': storage_sync_state,
                 'future_episodes': [
                     r['episode'] for r in rows
                     if r.get('episode') is not None
@@ -801,6 +870,13 @@ class API:
                         'poster': r.get('poster') or (group.get('poster') if group['key'].startswith('movie:') else None),
                         'library_ids': sorted({lid for ref in (r.get('evidence_refs') or ()) for lid in (ref.get('library_ids') or ())}),
                         'inventory_state': r.get('inventory_state'),
+                        'storage_state': 'present' if _is_storage_present(r) else None,
+                        'storage_sync_state': _storage_sync_state_for_row(r),
+                        'storage_evidence': (
+                            {k: v for k, v in (r.get('storage_evidence') or {}).items()
+                             if k in ('storage', 'path', 'name', 'size', 'sync_status', 'observed_at')}
+                            if _is_storage_present(r) and isinstance(r.get('storage_evidence'), dict) else None
+                        ),
                         'eligibility': r.get('eligibility'),
                         'ignored': bool(r.get('ignored')),
                         'covered': _row_covered(r),
@@ -815,6 +891,7 @@ class API:
                 'future_actionable_targets': future_actionable_targets,
             })
         return {
+            'scope_id': self.plugin.context.get('scope_id'),
             'generation': active['generation'],
             'report': active,
             'libraries': active.get('libraries') or [],
@@ -879,9 +956,17 @@ class API:
     def refresh_group(self, key: str, user=Depends(get_current_active_superuser)):
         actor(user)
         result = self.plugin.target_refresh.refresh_group(key)
-        if result.get('patched'):
+        if result.get('patched') or result.get('storage_changed'):
             self._invalidate_catalog()
-        return response(result, 'OK', '已复核入库并更新状态' if result.get('patched') else '暂未在 Emby 中发现新入库副本')
+        return response(result, 'OK', _format_refresh_message(result))
+
+    @guarded
+    def storage_sync_group(self, key: str, user=Depends(get_current_active_superuser)):
+        actor(user)
+        result = self.plugin.target_refresh.refresh_group(key, verify_storage=True, force_sync=True)
+        if result.get('patched') or result.get('storage_changed'):
+            self._invalidate_catalog()
+        return response(result, 'OK', _format_refresh_message(result, manual_sync=True))
 
     def _find_unit_row(self, key: str):
         active = self.store.get('state', 'active')
@@ -945,9 +1030,18 @@ class API:
     def refresh_unit(self, key: str, user=Depends(get_current_active_superuser)):
         actor(user)
         result = self.plugin.target_refresh.refresh(key)
-        if result.get('patched'):
+        if result.get('patched') or result.get('storage_changed'):
             self._invalidate_catalog()
-        return response(result, 'ACCEPTED', '仅补充正向库存证据；不据此证明其他目标缺失')
+        msg = _format_refresh_message(result) if (result.get('storage_found') or result.get('patched')) else '仅补充正向库存证据；不据此证明其他目标缺失'
+        return response(result, 'ACCEPTED', msg)
+
+    @guarded
+    def storage_sync_unit(self, key: str, user=Depends(get_current_active_superuser)):
+        actor(user)
+        result = self.plugin.target_refresh.refresh(key, verify_storage=True, force_sync=True)
+        if result.get('patched') or result.get('storage_changed'):
+            self._invalidate_catalog()
+        return response(result, 'OK', _format_refresh_message(result, manual_sync=True))
 
     @guarded
     def scan(self, body: ScanInput, user=Depends(get_current_active_superuser)):
@@ -971,7 +1065,7 @@ class API:
         def brief(task):
             return {k: task.get(k) for k in ('id', 'kind', 'state', 'phase', 'generation', 'source_generation',
                 'created_at', 'updated_at', 'requests', 'metadata_done', 'identity_done', 'dirty_count',
-                'dirty_done', 'code', 'target_key', 'library_retries')} | {
+                'dirty_done', 'storage_done', 'storage_total', 'code', 'target_key', 'library_retries')} | {
                 'error_count': len(task.get('errors') or []),
                 'metadata_pending': len(task.get('metadata_queue') or []),
                 'library_index': task.get('library_index', 0),
@@ -1027,7 +1121,8 @@ class API:
         eg_id = str(eg['id']) if isinstance(eg, dict) and eg.get('id') else target.get('episode_group')
         rows = [row for row in group.get('rows', []) if not row.get('ignored')
                 and row.get('eligibility') == 'eligible'
-                and row.get('inventory_state') in ('missing', 'unverified')]
+                and row.get('inventory_state') in ('missing', 'unverified')
+                and not _is_storage_present(row)]
         if not rows:
             rows = [row for row in group.get('rows', []) if not row.get('ignored')
                     and row.get('eligibility') == 'future'

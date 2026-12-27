@@ -87,8 +87,11 @@ def _quiet(config):
 
 
 class ScanScheduler:
-    def __init__(self, scanner):
+    def __init__(self, scanner, storage_sync=None, target_refresh=None, on_catalog_changed=None):
         self.scanner, self.store, self.config = scanner, scanner.store, scanner.config
+        self.storage_sync = storage_sync
+        self.target_refresh = target_refresh
+        self.on_catalog_changed = on_catalog_changed
 
     def due(self):
         active = self.store.get('state', 'active')
@@ -163,6 +166,19 @@ class ScanScheduler:
                 notifier.flush_pending()
             except Exception:
                 pass
+        if self.storage_sync is not None and self.target_refresh is not None and self.storage_sync.has_due_recheck():
+            has_active = (
+                self.store.has_active_task(('QUEUED', 'RUNNING', 'PAUSED'))
+                if hasattr(self.store, 'has_active_task')
+                else any(t.get('state') in ('QUEUED', 'RUNNING', 'PAUSED') for t in self.store.list_all('tasks'))
+            )
+            if not has_active:
+                try:
+                    res = self.storage_sync.process_due_rechecks(self.target_refresh, notifier=notifier)
+                    if (res.get('resolved') or res.get('timed_out')) and callable(self.on_catalog_changed):
+                        self.on_catalog_changed()
+                except Exception:
+                    pass
         kind = self.due()
         try:
             return self._start(kind)

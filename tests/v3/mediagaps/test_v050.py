@@ -276,10 +276,13 @@ class APIV050Tests(unittest.TestCase):
                 }],
             })
         # 1. ETag unchanged check
+        self.plugin.context['scope_id'] = 'scope-test'
         first = self.client.get('/v1/reports/catalog', headers=self.headers).json()['data']['result']
         etag = first['etag']
         self.assertTrue(etag)
         second = self.client.get(f'/v1/reports/catalog?etag={etag}', headers=self.headers).json()['data']['result']
+        self.assertEqual(first['scope_id'], 'scope-test')
+        self.assertEqual(second['scope_id'], 'scope-test')
         self.assertTrue(second['unchanged'])
         self.assertNotIn('items', second)
 

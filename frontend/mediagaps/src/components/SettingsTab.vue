@@ -57,7 +57,7 @@ const NUMERIC_DEFAULTS: Record<string, number> = {
   tmdb_rpm: 30, tmdb_concurrency: 2, poll_minutes: 15, poll_overlap_minutes: 5,
   reconcile_cycle_days: 7, cache_size_mib: 256, keep_generations: 5,
   idempotency_keep_days: 7, multi_episode_limit: 100, time_slice_seconds: 30,
-  mp_overlay_ttl_seconds: 60,
+  mp_overlay_ttl_seconds: 60, storage_cache_ttl_minutes: 30, sync_recheck_delay_seconds: 45,
 }
 
 function onSaveSettings() {
@@ -143,6 +143,91 @@ function onSaveSettings() {
     </div>
 
     <div v-if="settingsDraft" class="mg-panel">
+      <h3>网盘存储核验与自动同步入库（115 / CMS / STRM）</h3>
+      <p class="mg-muted mg-storage-lead">
+        扫描出现缺口时先核对网盘存储（通过 MoviePilot 整理历史 + 目录级缓存，防风控）：网盘同样缺失才报确定缺口；若仅网盘已有而 Emby 缺失，则自动触发同步入库并在延迟复核后转为已拥有。
+      </p>
+      <div class="mg-settings-grid">
+        <label class="mg-span-full">
+          <input v-model="settingsDraft.storage_verify_enabled" type="checkbox">
+          启用扫描缺口网盘存储核验（先验网盘再报缺）
+        </label>
+        <template v-if="settingsDraft.storage_verify_enabled">
+          <label><input v-model="settingsDraft.storage_auto_sync" type="checkbox"> 发现网盘已有时自动触发同步入库</label>
+          <label><input v-model="settingsDraft.sync_emby_refresh" type="checkbox"> 同步后触发目标 Emby 局部刷新</label>
+          <label>
+            目标存储标识
+            <input v-model="settingsDraft.storage_type" placeholder="u115">
+          </label>
+          <label>
+            网盘媒体根前缀
+            <input v-model="settingsDraft.strm_cloud_prefix" placeholder="/影视">
+          </label>
+          <label>
+            目录缓存（分钟）
+            <input v-model.number="settingsDraft.storage_cache_ttl_minutes" type="number" inputmode="numeric" min="1" max="1440">
+          </label>
+          <label>
+            延迟复核（秒）
+            <input v-model.number="settingsDraft.sync_recheck_delay_seconds" type="number" inputmode="numeric" min="10" max="600">
+          </label>
+          <label class="mg-span-full mg-wide-field">
+            同步入库模式
+            <select v-model="settingsDraft.storage_sync_mode">
+              <option value="cms_native">CMS 原生事件补投递（推荐：由 CMS 原生建 STRM、下载字幕并完整写入 cloud_data）</option>
+              <option value="local_strm">通用本地补写 .strm + Emby 刷新（不依赖 CMS，仅补写缺失 .strm）</option>
+              <option value="webhook">仅调用自定义 Webhook + Emby 刷新</option>
+            </select>
+          </label>
+
+          <template v-if="settingsDraft.storage_sync_mode === 'cms_native'">
+            <label class="mg-wide-field">
+              CMS 地址
+              <input v-model="settingsDraft.cms_base_url" placeholder="http://192.168.0.66:9527">
+            </label>
+            <label class="mg-wide-field">
+              CMS 用户名
+              <input v-model="settingsDraft.cms_username" autocomplete="off" placeholder="admin">
+            </label>
+            <label class="mg-wide-field">
+              CMS 密码
+              <input v-model="settingsDraft.cms_password" type="password" autocomplete="new-password" placeholder="用于认证调用 CMS 同步接口">
+            </label>
+            <label class="mg-wide-field">
+              CMS API Token（可选）
+              <input v-model="settingsDraft.cms_api_token" type="password" autocomplete="off" placeholder="留空则使用登录会话触发 /api/sync/lift">
+            </label>
+          </template>
+
+          <template v-else-if="settingsDraft.storage_sync_mode === 'local_strm'">
+            <label class="mg-span-full mg-wide-field">
+              本地 STRM 根目录
+              <input v-model="settingsDraft.strm_local_root" placeholder="例如 C:/Data/CMS/media/影视">
+            </label>
+            <label class="mg-span-full mg-wide-field">
+              STRM 302 地址模板
+              <input v-model="settingsDraft.strm_url_template" placeholder="例如 http://192.168.0.66:9527/d/{pickcode}.{ext}?/{name}">
+            </label>
+            <label class="mg-span-full mg-wide-field">
+              附加同步 Webhook（可选）
+              <input v-model="settingsDraft.sync_webhook_url" type="password" autocomplete="off" placeholder="可选：补写后顺带通知的 Webhook URL">
+            </label>
+          </template>
+
+          <template v-else>
+            <label class="mg-span-full mg-wide-field">
+              自定义同步 Webhook 地址
+              <input v-model="settingsDraft.sync_webhook_url" type="password" autocomplete="off" placeholder="https:// 或 http:// 同步触发地址">
+            </label>
+          </template>
+        </template>
+      </div>
+      <div class="mg-toolbar">
+        <button type="button" class="mg-primary" :disabled="loading" @click="onSaveSettings">保存并重新加载</button>
+      </div>
+    </div>
+
+    <div v-if="settingsDraft" class="mg-panel">
       <h3>插件设置</h3>
       <div class="mg-settings-grid">
         <label><input v-model="settingsDraft.enabled" type="checkbox"> 启用插件</label>
@@ -156,22 +241,22 @@ function onSaveSettings() {
           发现新增确定缺口时发送 MoviePilot 通知（仅局部增量/刷新触发，首次扫描不推，尊重静默时段）
         </label>
         <label>时区 <input v-model="settingsDraft.timezone"></label>
-        <label>电影缓冲天数 <input v-model.number="settingsDraft.movie_buffer_days" type="number" min="0" max="30"></label>
-        <label>剧集缓冲天数 <input v-model.number="settingsDraft.tv_buffer_days" type="number" min="0" max="30"></label>
-        <label>Emby 页大小 <input v-model.number="settingsDraft.emby_page_size" type="number" min="100" max="500"></label>
-        <label>Emby RPM <input v-model.number="settingsDraft.emby_rpm" type="number" min="1" max="60"></label>
-        <label>TMDB RPM <input v-model.number="settingsDraft.tmdb_rpm" type="number" min="10" max="120"></label>
-        <label>TMDB 并发 <input v-model.number="settingsDraft.tmdb_concurrency" type="number" min="1" max="4"></label>
-        <label>轮询间隔分钟 <input v-model.number="settingsDraft.poll_minutes" type="number" min="5" max="1440"></label>
-        <label>轮询重叠分钟 <input v-model.number="settingsDraft.poll_overlap_minutes" type="number" min="0" max="120"></label>
-        <label>对账周期天数 <input v-model.number="settingsDraft.reconcile_cycle_days" type="number" min="1" max="30"></label>
+        <label>电影缓冲天数 <input v-model.number="settingsDraft.movie_buffer_days" type="number" inputmode="numeric" min="0" max="30"></label>
+        <label>剧集缓冲天数 <input v-model.number="settingsDraft.tv_buffer_days" type="number" inputmode="numeric" min="0" max="30"></label>
+        <label>Emby 页大小 <input v-model.number="settingsDraft.emby_page_size" type="number" inputmode="numeric" min="100" max="500"></label>
+        <label>Emby RPM <input v-model.number="settingsDraft.emby_rpm" type="number" inputmode="numeric" min="1" max="60"></label>
+        <label>TMDB RPM <input v-model.number="settingsDraft.tmdb_rpm" type="number" inputmode="numeric" min="10" max="120"></label>
+        <label>TMDB 并发 <input v-model.number="settingsDraft.tmdb_concurrency" type="number" inputmode="numeric" min="1" max="4"></label>
+        <label>轮询间隔分钟 <input v-model.number="settingsDraft.poll_minutes" type="number" inputmode="numeric" min="5" max="1440"></label>
+        <label>轮询重叠分钟 <input v-model.number="settingsDraft.poll_overlap_minutes" type="number" inputmode="numeric" min="0" max="120"></label>
+        <label>对账周期天数 <input v-model.number="settingsDraft.reconcile_cycle_days" type="number" inputmode="numeric" min="1" max="30"></label>
         <label>静默时段 <input v-model="settingsDraft.quiet_hours" placeholder="23:00-07:00"></label>
-        <label>缓存上限 MiB <input v-model.number="settingsDraft.cache_size_mib" type="number" min="16" max="1024"></label>
-        <label>保留报告代 <input v-model.number="settingsDraft.keep_generations" type="number" min="2" max="10"></label>
-        <label>幂等保留天数 <input v-model.number="settingsDraft.idempotency_keep_days" type="number" min="1" max="90"></label>
-        <label>跨集上限 <input v-model.number="settingsDraft.multi_episode_limit" type="number" min="1" max="500"></label>
-        <label>时间片秒 <input v-model.number="settingsDraft.time_slice_seconds" type="number" min="5" max="300"></label>
-        <label>宿主状态缓存秒 <input v-model.number="settingsDraft.mp_overlay_ttl_seconds" type="number" min="0" max="600"></label>
+        <label>缓存上限 MiB <input v-model.number="settingsDraft.cache_size_mib" type="number" inputmode="numeric" min="16" max="1024"></label>
+        <label>保留报告代 <input v-model.number="settingsDraft.keep_generations" type="number" inputmode="numeric" min="2" max="10"></label>
+        <label>幂等保留天数 <input v-model.number="settingsDraft.idempotency_keep_days" type="number" inputmode="numeric" min="1" max="90"></label>
+        <label>跨集上限 <input v-model.number="settingsDraft.multi_episode_limit" type="number" inputmode="numeric" min="1" max="500"></label>
+        <label>时间片秒 <input v-model.number="settingsDraft.time_slice_seconds" type="number" inputmode="numeric" min="5" max="300"></label>
+        <label>宿主状态缓存秒 <input v-model.number="settingsDraft.mp_overlay_ttl_seconds" type="number" inputmode="numeric" min="0" max="600"></label>
       </div>
       <div class="mg-toolbar">
         <button type="button" class="mg-primary" :disabled="loading" @click="onSaveSettings">保存并重新加载</button>
@@ -282,7 +367,7 @@ function onSaveSettings() {
 }
 .mg-settings-section button:hover { border-color: var(--mg-accent); }
 .mg-settings-section button:disabled { opacity: .45; cursor: default; }
-.mg-primary { border-color: var(--mg-accent) !important; background: var(--mg-primary) !important; color: #fff !important; font-weight: 700; }
+.mg-primary { border-color: var(--mg-accent) !important; background: var(--mg-primary) !important; color: var(--mg-on-primary, #fff) !important; font-weight: 700; }
 .mg-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .mg-spacer { flex: 1; }
 .mg-muted { color: var(--mg-muted); }
@@ -311,6 +396,13 @@ function onSaveSettings() {
 .mg-settings-grid label input:not([type=checkbox]) { width: 120px; box-sizing: border-box; }
 .mg-settings-grid label:has(input[type=checkbox]) { justify-content: flex-start; }
 .mg-span-full { grid-column: 1 / -1; }
+.mg-storage-lead { margin: 0 0 8px; font-size: 12px; line-height: 1.5; }
+.mg-wide-field { flex-direction: column; align-items: stretch !important; gap: 5px !important; }
+.mg-wide-field input:not([type=checkbox]), .mg-wide-field select {
+  width: 100% !important; box-sizing: border-box;
+  border: 1px solid var(--mg-border); border-radius: 9px; padding: 7px 9px;
+  background: var(--mg-surface); color: var(--mg-text);
+}
 .mg-advanced summary { cursor: pointer; font-weight: 700; color: var(--mg-muted); }
 .mg-advanced h3 { margin-top: 14px; }
 .mg-suspect-card { border-top: 1px solid var(--mg-border); padding: 10px 0; }
@@ -337,4 +429,15 @@ function onSaveSettings() {
 .mg-override-main { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 13px; }
 .mg-override-main b { color: var(--mg-text); }
 .mg-small { padding: 5px 9px !important; font-size: 12px; }
+@media (max-width: 760px) {
+  .mg-settings-section { overflow-wrap: anywhere; }
+  .mg-task, .mg-task-actions { flex-wrap: wrap; }
+  .mg-scope-row label { width: 100%; min-width: 0; flex-direction: column; align-items: stretch; gap: 5px; }
+  .mg-scope-row select, .mg-settings-grid input { max-width: 100%; min-width: 0; }
+  .mg-settings-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse) {
+  .mg-settings-section input, .mg-settings-section select { font-size: 16px; }
+  .mg-settings-section button { min-height: 40px; }
+}
 </style>

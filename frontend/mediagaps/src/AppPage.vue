@@ -6,7 +6,8 @@ import {
   DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
   uniqueTargets, targetFromMovie, targetKey, chunkTargets, numberOrNull, formatCatalogCsv,
 } from './catalog'
-import { readCatalogPreview, writeCatalogPreview } from './catalog-cache'
+import { hostEnvironment, hostSnapshot, closeHost, confirmAction, exportTextFile, triggerHaptic } from './host-bridge'
+import { isVirtualOrigin, readCatalogPreview, writeCatalogPreview } from './catalog-cache'
 import { createRefreshCoordinator } from './refresh-coordinator'
 import { LABELS, taskPhase, taskProgress, singleTargetMovie } from './formatters'
 import StatsBar from './components/StatsBar.vue'
@@ -27,7 +28,9 @@ const props = defineProps<{
   subscriptionManager?: (req: Record<string, unknown>) => Promise<any>
 }>()
 
-const sdk = inject<any>('moviepilot:sdk', props.hostSdk || null)
+const emit = defineEmits(['close'])
+const sdk = inject<any>('moviepilot:sdk', null) || props.hostSdk
+const hostConfirm = inject<any>('moviepilot:confirm', null)
 const hostToast = inject<any>('moviepilot:toast', null) || sdk?.ui?.toast || null
 const nativeSubscribeFn = inject<any>('moviepilot:nativeSubscribe', props.nativeSubscribe || null) || sdk?.subscriptions?.create || null
 const subscriptionManagerFn = inject<any>('moviepilot:subscriptionManager', props.subscriptionManager || null) || sdk?.subscriptions?.manage || null
@@ -37,7 +40,9 @@ const request = (method: string, path: string, body?: unknown, key?: string, tim
 
 const pageElement = ref<HTMLElement | null>(null)
 const posterConfig = shallowRef<PosterSettings>()
-const theme = ref<'light' | 'dark'>('light')
+const { isAppHost, platform, theme, narrow, observe } = hostEnvironment(sdk, pageElement)
+const mobileFiltersOpen = ref(false)
+watch(narrow, value => { if (!value) mobileFiltersOpen.value = false })
 const tab = ref<'gaps' | 'ignore' | 'settings'>('gaps')
 const activityCount = ref(0)
 const loading = computed(() => activityCount.value > 0)
@@ -53,23 +58,73 @@ let prefSaveTimer: ReturnType<typeof setTimeout> | null = null
 let coverageRefreshAttempts = 0
 let scanPollErrors = 0
 let themeCleanup: (() => void) | undefined
-let themeObserver: MutationObserver | undefined
+let backCleanup: (() => void) | undefined
+let pendingReturnRefresh = false
 
-function identityScope() {
-  let snapshot: any = null
-  try { snapshot = sdk?.environment?.getSnapshot?.() } catch {}
-  const userId = snapshot?.user?.id ?? snapshot?.currentUser?.id ?? sdk?.context?.userId
-  const instanceId = sdk?.context?.instanceId ?? sdk?.context?.pluginId ?? props.pluginId
-  const base = `${window.location.origin}:${props.pluginId}:${instanceId}`
-  return { preferences: `${base}:${userId ?? 'preferences'}`, preview: userId == null ? null : `${base}:${userId}` }
+const virtualOrigin = isVirtualOrigin(window.location)
+const snapshot = hostSnapshot(sdk)
+const userId = snapshot?.user?.id ?? snapshot?.currentUser?.id ?? sdk?.context?.userId
+const instanceId = sdk?.context?.instanceId
+const webBase = `${window.location.origin}:${props.pluginId}:${instanceId ?? sdk?.context?.pluginId ?? props.pluginId}`
+// The shell shares an origin across servers and may omit instanceId. Only trust
+// a namespace obtained from this user's server-side preferences in that case.
+let namespace = instanceId || ''
+let scopeId = ''
+let preferencesEdited = false
+let preferencesLoaded = false
+let restoredValue = ''
+function storageIdentity() {
+  if (!virtualOrigin) return webBase + ':' + (userId ?? 'preferences')
+  if (!namespace || userId == null) return null
+  return JSON.stringify([webBase, namespace, userId])
 }
-const storageScope = identityScope()
-const preferenceKey = `mediagaps:preferences:v2:${storageScope.preferences}`
+function previewIdentity() { return userId == null ? null : storageIdentity() }
+function preferenceKey() {
+  const key = storageIdentity()
+  return key && 'mediagaps:preferences:v2:' + key
+}
 function restoredPreferences() {
-  try { return normalizePreferences(JSON.parse(localStorage.getItem(preferenceKey) || '{}')) }
+  const key = preferenceKey()
+  try { return normalizePreferences(key && JSON.parse(localStorage.getItem(key) || '{}')) }
   catch { return normalizePreferences({}) }
 }
 const preferences = reactive(restoredPreferences())
+
+function cachePreferences(value: typeof preferences) {
+  const key = preferenceKey()
+  if (key) try { localStorage.setItem(key, JSON.stringify(value)) } catch {}
+}
+
+function savePreferences() {
+  prefSaveTimer = null
+  const value = normalizePreferences(preferences)
+  cachePreferences(value)
+  if (virtualOrigin && !preferencesLoaded) return
+  const payload = virtualOrigin ? { ...value, namespace, scopeId } : value
+  try { void Promise.resolve(sdk?.preferences?.set?.('preferences_v2', payload)).catch(() => {}) } catch {}
+}
+
+async function restoreHostState() {
+  let saved
+  try { saved = await sdk?.preferences?.get?.('preferences_v2') } catch { /* Local fallback. */ }
+  if (disposed) return
+  preferencesLoaded = true
+  if (virtualOrigin) {
+    namespace ||= saved?.namespace || globalThis.crypto?.randomUUID?.() || ''
+    if (!catalogFetched.value) scopeId = saved?.scopeId || ''
+  }
+  if (saved && !preferencesEdited) {
+    const value = normalizePreferences(saved)
+    restoredValue = JSON.stringify(value)
+    Object.assign(preferences, value)
+    cachePreferences(value)
+  }
+  if (virtualOrigin && catalogFetched.value && (saved?.scopeId !== scopeId || preferencesEdited)) savePreferences()
+  if (!catalogFetched.value) {
+    const preview = await readCatalogPreview(previewIdentity(), scopeId)
+    if (preview && !catalogFetched.value && !disposed) applyCatalog(preview, false)
+  }
+}
 const {
   searchQuery, statusFilter, typeFilter, libraryFilter, gapFilter, subscriptionFilter, seasonGapFilter,
   ratingMin, votesMin, unratedOnly, secondarySort, secondaryDirection,
@@ -112,6 +167,8 @@ const resultCounts = computed(() => ({
 }))
 
 const detail = shallowRef<any>(null)
+const parentTvGroupCard = shallowRef<AnyItem>()
+let detailRequest = 0
 const detailMovies = computed(() => detail.value?.kind === 'movie'
   ? withPresentation([detail.value.card], artwork.value)[0].movies || [] : [])
 const detailRows = ref<AnyItem[]>([])
@@ -135,13 +192,15 @@ const rules = ref<any[]>([])
 const summary = computed(() => catalog.value?.summary || {})
 
 function showToast(message: string, type: 'success' | 'info' | 'warning' | 'error' = 'success') {
-  toast.value = { message, type }
+  if (disposed) return
   if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { toast.value = null }, 3000)
+  toast.value = null
   try {
     const target = hostToast?.[type] || hostToast?.info
-    target?.(message)
-  } catch {}
+    if (target) { target.call(hostToast, message); return }
+  } catch { /* Show the in-page fallback. */ }
+  toast.value = { message, type }
+  toastTimer = setTimeout(() => { toast.value = null }, 3000)
 }
 
 function errorText(e: any) {
@@ -184,6 +243,11 @@ function applyCatalog(result: any, authoritative = true) {
   }
   const valid = new Set(displayItems.value.map(item => item.key))
   selectedKeys.value = selectedKeys.value.filter(key => valid.has(key))
+  if (parentTvGroupCard.value) {
+    const parentKey = parentTvGroupCard.value.key
+    parentTvGroupCard.value = prepareCatalog(catalogItems.value, 'tv', true, includeUpcoming.value)
+      .find(item => item.key === parentKey && item.isTvGroup)
+  }
   if (detail.value?.card) {
     const old = detail.value
     const candidates = prepareCatalog(catalogItems.value, old.card.isMovieUnit ? 'movie' : 'all', Boolean(old.card.isTvGroup), includeUpcoming.value)
@@ -217,6 +281,10 @@ async function readCatalog(silent: boolean): Promise<void> {
       scheduleCoverageRefresh()
       return
     }
+    if (virtualOrigin && scopeId !== result?.scope_id) {
+      scopeId = result?.scope_id || ''
+      if (preferencesLoaded) savePreferences()
+    }
     applyCatalog(result)
     const nextMode = result?.presentation_version >= 2 ? 3 : result?.presentation_version ? 2 : 1
     if (result?.report && artworkMode !== nextMode) {
@@ -231,7 +299,7 @@ async function readCatalog(silent: boolean): Promise<void> {
     })
     scheduleCoverageRefresh()
     if (previewTimer) clearTimeout(previewTimer)
-    previewTimer = setTimeout(() => { if (!disposed) void writeCatalogPreview(storageScope.preview, result) }, 250)
+    previewTimer = setTimeout(() => { if (!disposed) void writeCatalogPreview(previewIdentity(), result) }, 250)
   } catch (e: any) {
     if (disposed) return
     catalogError.value = errorText(e)
@@ -362,14 +430,10 @@ function exportGapsCsv() {
     showToast('当前筛选没有可导出的项目', 'info')
     return
   }
-  const csv = formatCatalogCsv(displayItems.value)
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = `mediagaps-gaps-${new Date().toISOString().slice(0, 10)}.csv`
-  a.click()
-  URL.revokeObjectURL(a.href)
-  showToast(`已导出 ${displayItems.value.length} 项缺口清单`, 'success')
+  void guard(async () => {
+    const name = `mediagaps-gaps-${new Date().toISOString().slice(0, 10)}.csv`
+    showToast(await exportTextFile(sdk, `${displayItems.value.length} 项缺口清单`, name, 'text/csv', formatCatalogCsv(displayItems.value)), 'info')
+  }, true)
 }
 
 watch(includeUpcoming, (val) => {
@@ -383,11 +447,10 @@ watch([searchQuery, libraryFilter, ratingMin, votesMin, unratedOnly, yearMin, ye
 watch(preferences, () => {
   renderLimit.value = 48
   lastSelectIndex.value = null
+  if (!preferencesEdited && restoredValue === JSON.stringify(normalizePreferences(preferences))) return
+  preferencesEdited = true
   if (prefSaveTimer) clearTimeout(prefSaveTimer)
-  prefSaveTimer = setTimeout(() => {
-    prefSaveTimer = null
-    if (!disposed) try { localStorage.setItem(preferenceKey, JSON.stringify(normalizePreferences(preferences))) } catch {}
-  }, 250)
+  prefSaveTimer = setTimeout(savePreferences, 250)
 }, { deep: true })
 
 function toggleSelected(key: string, value?: boolean) {
@@ -455,6 +518,7 @@ async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgra
   if (!requireCurrentCatalog()) return null
   const unique = uniqueTargets(targets)
   if (!unique.length) { showToast(intent === 'upgrade' ? '所选项目没有已拥有的洗版目标' : '没有可补缺的目标', 'info'); return null }
+  void triggerHaptic(sdk)
   const chunks = chunkTargets(unique, 20)
   const outcomes: AnyItem[] = []
   lastIntent.value = intent
@@ -532,21 +596,72 @@ async function retryFailedTargets() {
   await guard(async () => { await quickSubscribeTargets(targets, lastIntent.value, true) })
 }
 
+function formatRefreshOutcome(result: any, manualSync = false): { text: string; tone: 'success' | 'info' | 'warning' } {
+  const patched = Number(result?.patched || 0)
+  const found = Number(result?.storage_found || 0)
+  const synced = Number(result?.storage_synced || 0)
+  const details = Array.isArray(result?.sync_details) ? result.sync_details : []
+  const err = details.find((d: any) => d?.error)?.error
+  if (patched && !found) return { text: `已发现 ${patched} 项新入库并更新缺口状态`, tone: 'success' }
+  if (found) {
+    if (err) return { text: `网盘已核实 ${found} 项，但同步失败：${err}`, tone: 'warning' }
+    if (synced) return { text: `${patched ? `Emby 新增 ${patched} 项；` : ''}网盘核实 ${found} 项已触发同步入库，稍后将自动复核`, tone: 'success' }
+    return { text: `网盘已核实 ${found} 项存在，已标记为存储待入库`, tone: 'info' }
+  }
+  return { text: manualSync ? 'Emby 与网盘均未发现可同步文件' : '暂未在 Emby 中发现新入库副本', tone: 'info' }
+}
+
 async function refreshCardGroup(card: AnyItem) {
   if (!requireCurrentCatalog()) return
   const targetKeyStr = card.isTvGroup ? card.key : (card.collection_key || card.key)
   await cardAction(card.key, async () => {
-    const result = await request('post', `groups/${encodeURIComponent(targetKeyStr)}/refresh`, {}, undefined, 30000)
-    if (result?.patched) {
-      showToast('已发现新入库并更新缺口状态', 'success')
+    const result = await request('post', `groups/${encodeURIComponent(targetKeyStr)}/refresh`, {}, undefined, 45000)
+    const outcome = formatRefreshOutcome(result, false)
+    showToast(outcome.text, outcome.tone)
+    if (result?.patched || result?.storage_changed) {
       catalogEtag = ''
       await refreshCatalog(true, true)
       if (detail.value?.kind === 'tv' && detail.value.card?.key) {
         const group = await request('get', `reports/groups/${encodeURIComponent(detail.value.card.key)}`)
         detailRows.value = group?.rows || []
       }
-    } else {
-      showToast('暂未在 Emby 中发现新入库副本', 'info')
+    }
+  })
+}
+
+async function storageSyncCardGroup(card: AnyItem) {
+  if (!requireCurrentCatalog()) return
+  const targetKeyStr = card.isTvGroup ? card.key : (card.collection_key || card.key)
+  await cardAction(card.key, async () => {
+    void triggerHaptic(sdk)
+    const result = await request('post', `groups/${encodeURIComponent(targetKeyStr)}/storage-sync`, {}, undefined, 60000)
+    const outcome = formatRefreshOutcome(result, true)
+    showToast(outcome.text, outcome.tone)
+    if (result?.patched || result?.storage_changed || result?.storage_synced) {
+      catalogEtag = ''
+      await refreshCatalog(true, true)
+      if (detail.value?.kind === 'tv' && detail.value.card?.key) {
+        const group = await request('get', `reports/groups/${encodeURIComponent(detail.value.card.key)}`)
+        detailRows.value = group?.rows || []
+      }
+    }
+  })
+}
+
+async function storageSyncUnit(row: AnyItem) {
+  if (!requireCurrentCatalog() || !row?.key) return
+  await cardAction(row.key, async () => {
+    void triggerHaptic(sdk)
+    const result = await request('post', `units/${encodeURIComponent(row.key)}/storage-sync`, {}, undefined, 60000)
+    const outcome = formatRefreshOutcome(result, true)
+    showToast(outcome.text, outcome.tone)
+    if (result?.patched || result?.storage_changed || result?.storage_synced) {
+      catalogEtag = ''
+      await refreshCatalog(true, true)
+      if (detail.value?.kind === 'tv' && detail.value.card?.key) {
+        const group = await request('get', `reports/groups/${encodeURIComponent(detail.value.card.key)}`)
+        detailRows.value = group?.rows || []
+      }
     }
   })
 }
@@ -646,6 +761,20 @@ async function openMpSearch(card: AnyItem) {
   window.location.hash = '#/resource?keyword=' + encodeURIComponent(item.title)
 }
 
+function openedNativePage(result: any, page: string) {
+  if (result?.status !== 'opened' || result?.success === false) return false
+  pendingReturnRefresh = true
+  showToast(`已打开${page}，操作后返回将自动刷新`, 'info')
+  return true
+}
+
+function onReturn() {
+  if (disposed || !pendingReturnRefresh || document.visibilityState === 'hidden') return
+  pendingReturnRefresh = false
+  coverageRefreshAttempts = 0
+  void refreshCatalog(true, true)
+}
+
 async function openNativeSubscribe(card: AnyItem) {
   if (!requireCurrentCatalog()) return
   if (card.media_type === 'movie' && !card.isMovieUnit) {
@@ -662,6 +791,7 @@ async function openNativeSubscribe(card: AnyItem) {
     if (nativeSubscribeFn) {
       try {
         const result = await nativeSubscribeFn(media)
+        if (openedNativePage(result, '媒体详情页')) return
         if (result?.success) { showToast('已打开 MoviePilot 原生订阅', 'success'); return }
         if (result?.cancelled || ['CANCELLED', 'PERMISSION_DENIED', 'HOST_DISPOSED'].includes(result?.code)) {
           if (result?.message) showToast(result.message, 'info')
@@ -685,7 +815,7 @@ async function openMpDetail(card: AnyItem) {
         type: item.media_type === 'movie' ? '电影' : '电视剧',
         title: item.title, year: item.year ?? undefined, season: item.season ?? undefined,
       })
-      if (result?.success) return
+      if (openedNativePage(result, '媒体详情页') || result?.success) return
     } catch {}
   }
   window.open(`https://www.themoviedb.org/${item.media_type === 'tv' ? 'tv' : 'movie'}/${item.media_id}`, '_blank')
@@ -700,10 +830,21 @@ async function manageSubscription(card: AnyItem, action: 'edit' | 'search' = 'ed
     return
   }
   const subscriptionId = ids[0]
-  if (!subscriptionId) { showToast('没有找到对应订阅', 'info'); return }
+  if (!Number.isSafeInteger(Number(subscriptionId)) || Number(subscriptionId) <= 0) { showToast('没有找到对应订阅', 'info'); return }
+  if (isAppHost && action === 'search') {
+    await cardAction('search:' + subscriptionId, async () => {
+      const response = await props.api.post(`subscribe/search/${Number(subscriptionId)}`)
+      const result = typeof response?.success === 'boolean' ? response : response?.data
+      if (result?.success !== true) throw new Error(result?.message || '未确认订阅搜索结果，请在 MP 中核对')
+      showToast(result.message || '已触发订阅搜索')
+      await refreshCatalog(true, true)
+    })
+    return
+  }
   if (!subscriptionManagerFn) { showToast('宿主未提供订阅管理能力', 'warning'); return }
   try {
     const result = await subscriptionManagerFn({ action, subscriptionId: Number(subscriptionId), onChanged: () => refreshCatalog(true, true) })
+    if (openedNativePage(result, '订阅管理页')) return
     if (result?.success) showToast(action === 'search' ? '已触发订阅搜索' : '已打开订阅管理', 'success')
     else showToast(result?.message || '订阅操作未完成', 'warning')
     catalogEtag = ''
@@ -714,6 +855,8 @@ async function manageSubscription(card: AnyItem, action: 'edit' | 'search' = 'ed
 }
 
 async function openDetail(card: AnyItem, season?: AnyItem) {
+  const requestId = ++detailRequest
+  if (!season) parentTvGroupCard.value = undefined
   if (card.isTvGroup && !season) {
     detail.value = { kind: 'tvgroup', card }
     detailRows.value = []
@@ -723,6 +866,8 @@ async function openDetail(card: AnyItem, season?: AnyItem) {
   if (item.media_type === 'tv') {
     await guard(async () => {
       const group = await request('get', `reports/groups/${encodeURIComponent(item.key)}`)
+      if (disposed || requestId !== detailRequest) return
+      parentTvGroupCard.value = season && card.isTvGroup ? card : undefined
       detail.value = { kind: 'tv', card: item, group }
       detailRows.value = group?.rows || []
     }, true)
@@ -731,12 +876,33 @@ async function openDetail(card: AnyItem, season?: AnyItem) {
   detail.value = { kind: 'movie', card: item }
 }
 
-function openSeasonDetail(season: AnyItem) {
-  const card = detail.value?.card?.seasons?.find((item: AnyItem) => item.key === season.key) || season
-  void openDetail(card)
+function openSeasonDetail(season: AnyItem, parent?: AnyItem) {
+  const group = parent || detail.value?.card
+  if (group?.isTvGroup) void openDetail(group, season)
+  else void openDetail(season)
 }
 
-function closeDetail() { detail.value = null }
+function closeDetail() {
+  detailRequest++
+  detail.value = null
+  parentTvGroupCard.value = undefined
+  detailRows.value = []
+}
+
+function handleBack() {
+  if (detail.value?.kind === 'tv' && parentTvGroupCard.value) {
+    void openDetail(parentTvGroupCard.value)
+  } else if (detail.value) closeDetail()
+  else if (mobileFiltersOpen.value) mobileFiltersOpen.value = false
+  else if (selectedKeys.value.length) clearSelection()
+  else if (tab.value !== 'gaps') switchTab('gaps')
+  else return false
+  return true
+}
+
+function backOrClose() {
+  if (!handleBack()) void closeHost(sdk, () => emit('close'))
+}
 
 async function loadVersions(row: AnyItem) {
   await guard(async () => {
@@ -778,6 +944,7 @@ async function selectEpisodeGroup(mediaId: string, mode: 'auto' | 'default' | 'g
         const updatedSeason = (updatedTv?.isTvGroup ? updatedTv.seasons : [updatedTv]).find((s: AnyItem) => s?.key === key)
         if (updatedSeason) {
           const group = await request('get', `reports/groups/${encodeURIComponent(key)}`)
+          if (disposed || detail.value?.card?.key !== key) return
           detail.value = { kind: 'tv', card: updatedSeason, group }
           detailRows.value = group?.rows || []
         } else if (updatedTv) {
@@ -849,6 +1016,21 @@ async function loadSettings() {
     notify_new_gaps: false,
     strict_identity_scope: true,
     use_episode_groups: true,
+    storage_verify_enabled: false,
+    storage_type: 'u115',
+    storage_auto_sync: true,
+    storage_sync_mode: 'cms_native',
+    storage_cache_ttl_minutes: 30,
+    sync_recheck_delay_seconds: 45,
+    sync_emby_refresh: true,
+    cms_base_url: '',
+    cms_username: '',
+    cms_password: '',
+    cms_api_token: '',
+    strm_cloud_prefix: '/影视',
+    strm_local_root: '',
+    strm_url_template: '',
+    sync_webhook_url: '',
     ...(result?.config || {}),
   }
   settingsRevision.value = result?.revision || ''
@@ -905,20 +1087,15 @@ async function loadAdvanced() {
 async function exportDiagnostics() {
   await guard(async () => {
     const data = await request('get', 'diagnostics/bundle')
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = `mediagaps-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
-    a.click()
-    URL.revokeObjectURL(a.href)
-    showToast('诊断包已导出', 'success')
+    const name = `mediagaps-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+    showToast(await exportTextFile(sdk, '诊断包', name, 'application/json', JSON.stringify(data, null, 2)), 'info')
   })
 }
 
 async function cleanup() {
   const keep = Math.min(10, Math.max(2, Number(settingsDraft.value?.keep_generations) || 5))
-  if (!confirm(`只删除最近 ${keep} 份成功报告之外的旧报告代与可再生数据，保留用户规则、订阅记录和活动任务。继续？`)) return
   await guard(async () => {
+    if (!await confirmAction(sdk, hostConfirm, `只删除最近 ${keep} 份成功报告之外的旧报告代与可再生数据，保留用户规则、订阅记录和活动任务。继续？`) || disposed) return
     cleanupInfo.value = await request('post', 'cache/cleanup', { keep_generations: keep })
     showToast(`清理完成（已保留最近 ${keep} 份报告）`, 'success')
     catalogEtag = ''
@@ -952,22 +1129,25 @@ async function batchRestore(ids: string[]) {
 }
 
 function switchTab(next: 'gaps' | 'ignore' | 'settings') {
+  if (next !== 'gaps') mobileFiltersOpen.value = false
   tab.value = next
   if (next === 'ignore') void guard(loadRules, true)
   if (next === 'settings') void guard(async () => { await loadScans(); await loadSettings(); void loadScopeOptions(); void loadEpisodeGroupOverrides() }, true)
 }
 
-function updateTheme(snapshot?: any) {
-  const supplied = snapshot?.theme
-  const explicit = typeof supplied === 'string' ? supplied : typeof supplied?.dark === 'boolean' ? (supplied.dark ? 'dark' : 'light') : null
-  if (explicit === 'dark' || explicit === 'light') { theme.value = explicit; return }
-  const hostDark = pageElement.value?.closest('.v-theme--dark')
-  const hostLight = pageElement.value?.closest('.v-theme--light')
-  theme.value = hostDark ? 'dark' : hostLight ? 'light' : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-}
-
 const loadMoreEl = ref<HTMLElement | null>(null)
 const showBackTop = ref(false)
+const batchBar = ref<HTMLElement | null>(null)
+const batchHeight = ref(0)
+watch(batchBar, (bar, _, cleanup) => {
+  const measure = () => { batchHeight.value = bar?.offsetHeight || 0 }
+  measure()
+  if (bar && typeof ResizeObserver !== 'undefined') {
+    const observer = new ResizeObserver(measure)
+    observer.observe(bar)
+    cleanup(() => observer.disconnect())
+  }
+}, { flush: 'post' })
 let loadMoreObserver: IntersectionObserver | undefined
 
 function setupLoadMoreObserver() {
@@ -997,14 +1177,13 @@ onMounted(() => {
   void props.api.get('system/global?token=moviepilot', { timeout: 3000, feedback: 'silent' })
     .then((data: any) => { posterConfig.value = posterSettings(data) })
     .catch(() => { posterConfig.value = posterSettings() })
-  updateTheme()
-  try { themeCleanup = sdk?.environment?.subscribe?.(updateTheme) } catch {}
-  themeObserver = new MutationObserver(() => updateTheme())
-  let ancestor = pageElement.value?.parentElement
-  while (ancestor) { themeObserver.observe(ancestor, { attributes: true, attributeFilter: ['class'] }); ancestor = ancestor.parentElement }
+  themeCleanup = observe()
+  try { backCleanup = sdk?.navigation?.onBack?.(handleBack) } catch {}
+  document.addEventListener('visibilitychange', onReturn)
+  window.addEventListener('focus', onReturn)
   if (typeof window.addEventListener === 'function') window.addEventListener('scroll', onWindowScroll, { passive: true })
   setupLoadMoreObserver()
-  void readCatalogPreview(storageScope.preview).then(preview => { if (preview && !catalogFetched.value && !disposed) applyCatalog(preview, false) })
+  void restoreHostState()
   void refreshCatalog()
   void loadScans().catch(() => { /* Report loading remains independent of task status. */ })
 })
@@ -1016,16 +1195,21 @@ onUnmounted(() => {
   if (typeof window.removeEventListener === 'function') window.removeEventListener('scroll', onWindowScroll)
   for (const timer of [toastTimer, coverageTimer, scanTimer, previewTimer, prefSaveTimer]) if (timer) clearTimeout(timer)
   themeCleanup?.()
-  themeObserver?.disconnect()
+  if (typeof backCleanup === 'function') backCleanup()
+  if (prefSaveTimer) savePreferences()
+  globalThis.document?.removeEventListener('visibilitychange', onReturn)
+  window.removeEventListener?.('focus', onReturn)
 })
 </script>
 
 <template>
-  <main ref="pageElement" class="mg-page" :data-theme="theme">
+  <main ref="pageElement" class="mg-page" :style="{ '--mg-batch-height': batchHeight + 'px' }"
+        :data-theme="theme" :data-app-host="isAppHost" :data-platform="platform">
     <header class="mg-header">
+      <button v-if="isAppHost" type="button" class="mg-back" aria-label="返回" @click="backOrClose">←</button>
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.5.4</small></h1>
+        <h1>MediaGaps <small>0.5.6</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
@@ -1064,6 +1248,7 @@ onUnmounted(() => {
       <StatsBar :summary="summary" :status-filter="statusFilter" :include-upcoming="includeUpcoming" @select-status="statusFilter = $event" />
 
       <FilterToolbar
+        v-model:mobile-open="mobileFiltersOpen"
         :preferences="preferences"
         :libraries="catalogLibraries"
         :counts="counts"
@@ -1117,6 +1302,7 @@ onUnmounted(() => {
           @mp-search="openMpSearch"
           @manage-sub="manageSubscription"
           @refresh-group="refreshCardGroup"
+          @storage-sync="storageSyncCardGroup"
           @ignore="ignoreCard"
         />
       </div>
@@ -1182,7 +1368,7 @@ onUnmounted(() => {
       @load-advanced="loadAdvanced"
     />
 
-    <div v-if="selectedCards.length && tab === 'gaps' && !catalogPreview" class="mg-batch-bar">
+    <div v-if="selectedCards.length && tab === 'gaps' && !catalogPreview" ref="batchBar" class="mg-batch-bar">
       <span>已选 {{ selectedCards.length }} 个项目（包含 {{ selectedFillTargets.length }} 个待订阅目标）</span>
       <button type="button" class="mg-primary" :disabled="loading || !!batchProgress || !mutationsReady || !selectedFillTargets.length" @click="batchQuick('fill_gap')">
         一键批量补缺 ({{ selectedFillTargets.length }})
@@ -1197,6 +1383,8 @@ onUnmounted(() => {
     </div>
 
     <DetailDialog
+      :can-return-to-group="detail?.kind === 'tv' && !!parentTvGroupCard"
+      @back="handleBack"
       :detail="detail"
       :detail-movies="detailMovies"
       :detail-rows="detailRows"
@@ -1218,6 +1406,8 @@ onUnmounted(() => {
       @mp-detail="openMpDetail"
       @manage-sub="manageSubscription"
       @refresh-group="refreshCardGroup"
+      @storage-sync="storageSyncCardGroup"
+      @storage-sync-unit="storageSyncUnit"
       @ignore-card="ignoreCard"
       @ignore-episode="ignoreEpisode"
       @open-season="openSeasonDetail"
@@ -1234,7 +1424,8 @@ onUnmounted(() => {
   --mg-border: #c9d8d2; --mg-accent: #176d58; --mg-accent-soft: #e4f2ec; --mg-primary: #247867;
   --mg-warning: #8a5600; --mg-warning-bg: #fff2cf; --mg-info: #1e5684; --mg-info-bg: #e4f0fb;
   --mg-error: #9c2f25; --mg-error-bg: #fff0ed;
-  color-scheme: light; max-width: 1500px; margin: 0 auto; padding: 22px 24px 140px;
+  --mg-safe: var(--mp-safe-bottom, env(safe-area-inset-bottom, 0px));
+  color-scheme: light; max-width: 1500px; margin: 0 auto; padding: 22px 24px max(140px, calc(32px + var(--mg-safe) + var(--mg-batch-height)));
   color: var(--mg-text); background: var(--mg-bg); border-radius: 14px;
 }
 .mg-page[data-theme=dark] {
@@ -1249,7 +1440,7 @@ onUnmounted(() => {
 .mg-page button { font: inherit; border: 1px solid var(--mg-border); background: var(--mg-surface); color: var(--mg-text); border-radius: 9px; padding: 8px 12px; cursor: pointer; }
 .mg-page button:hover { border-color: var(--mg-accent); }
 .mg-page button:disabled { opacity: .45; cursor: default; }
-.mg-page .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; font-weight: 700; }
+.mg-page .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: var(--mg-on-primary, #fff); font-weight: 700; }
 .mg-page .mg-small { padding: 6px 9px; font-size: 12px; }
 .mg-header { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 14px; }
 .mg-header h1 { margin: 3px 0 6px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -.03em; }
@@ -1275,7 +1466,7 @@ onUnmounted(() => {
 .mg-result-row small { grid-column: 1 / -1; color: var(--mg-muted); overflow-wrap: anywhere; }
 .mg-operation-results summary { cursor: pointer; padding: 10px 0; }
 .mg-batch-bar {
-  position: fixed; z-index: 30; left: 50%; bottom: 18px; transform: translateX(-50%);
+  position: fixed; z-index: 30; left: 50%; bottom: calc(18px + var(--mg-safe)); transform: translateX(-50%);
   width: min(940px, calc(100vw - 28px)); box-sizing: border-box; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   padding: 10px 12px; border: 1px solid var(--mg-border); border-radius: 14px;
   background: var(--mg-surface); box-shadow: 0 12px 40px #183f3226; backdrop-filter: blur(8px); font-size: 13px;
@@ -1285,7 +1476,7 @@ onUnmounted(() => {
 .mg-empty { color: var(--mg-muted); padding: 18px 4px; }
 .mg-load-more { display: flex; justify-content: center; padding: 16px 0 4px; }
 .mg-back-top {
-  position: fixed; right: 20px; bottom: 24px; z-index: 25;
+  position: fixed; right: 20px; bottom: calc(24px + var(--mg-safe) + var(--mg-batch-height)); z-index: 25;
   box-shadow: 0 8px 24px #183f3226; border-radius: 999px !important; padding: 8px 14px !important;
 }
 .mg-error { color: var(--mg-error); background: var(--mg-error-bg); border: 1px solid var(--mg-border); border-radius: 9px; padding: 9px 12px; }
@@ -1294,13 +1485,49 @@ onUnmounted(() => {
 .mg-toast-error { background: #9c2f25; }
 .mg-toast-info { background: #345a78; }
 
+.mg-page[data-app-host=true] { padding: 10px 12px calc(68px + var(--mg-safe) + var(--mg-batch-height)); }
+.mg-page[data-app-host=true] .mg-header { align-items: center; gap: 8px; margin: 0; }
+.mg-page[data-app-host=true] .mg-eyebrow, .mg-page[data-app-host=true] .mg-header p { display: none; }
+.mg-page[data-app-host=true] h1 { font-size: 20px; margin: 0; }
+.mg-page .mg-back { padding: 0; width: 40px; height: 40px; font-size: 22px; }
+.mg-header-actions { margin-left: auto; }
+
 @media (max-width: 760px) {
-  .mg-page { padding: 14px; }
-  .mg-header { flex-direction: column; }
-  .mg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mg-batch-bar { bottom: 8px; }
+  .mg-page, .mg-page[data-app-host=true] { padding: 2px 10px calc(68px + var(--mg-safe) + var(--mg-batch-height)); }
+  .mg-page .mg-header, .mg-page[data-app-host=true] .mg-header { align-items: center; gap: 4px; margin: 0; flex-wrap: wrap; }
+  .mg-header p, .mg-eyebrow, .mg-header h1 small { display: none; }
+  .mg-header h1, .mg-page[data-app-host=true] h1 { font-size: 17px; margin: 0; }
+  .mg-header-actions { gap: 4px; }
+  .mg-page .mg-back { height: 38px; width: 38px; }
+  .mg-header-actions button { font-size: 12px; padding: 6px; min-height: 36px; }
+  .mg-tabs { margin: 0 0 4px; gap: 0; }
+  .mg-tabs button { flex: 1; min-height: 36px; font-size: 13px; padding: 6px 2px; }
+  .mg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .mg-tabs button:not(.is-active):hover { border-bottom-color: transparent; }
+  .mg-batch-bar { bottom: calc(8px + var(--mg-safe)); padding: 8px; gap: 6px; max-height: 45vh; overflow: auto; }
+  .mg-batch-bar span { flex-basis: 100%; }
+  .mg-batch-bar button { flex: 1 0 42%; padding: 7px 3px; min-height: 36px; }
+  .mg-batch-note { font-size: 11px; }
+  .mg-toast { width: max-content; max-width: 85vw; overflow-wrap: anywhere; }
 }
-@media (max-width: 430px) {
+@media (max-width: 309px) {
   .mg-grid { grid-template-columns: 1fr; }
+}
+.mg-page[data-app-host=true] {
+  --mg-bg: transparent;
+  --mg-surface: var(--mp-surface-glass, var(--mg-fallback, #fff));
+  --mg-raised: var(--mp-surface-elevated, var(--mg-fallback, #f8fbfa));
+  --mg-border: var(--mp-surface-border, #82918b55);
+  --mg-text: var(--mp-text-primary, var(--mg-fallback-text, #17332b));
+  --mg-muted: var(--mp-text-secondary, var(--mg-fallback-muted, #536c62));
+  --mg-accent: var(--mp-accent, var(--mg-fallback-accent, #176d58));
+  --mg-primary: var(--mp-accent, #247867);
+  --mg-on-primary: var(--mp-on-accent, #fff);
+  --mg-accent-soft: color-mix(in srgb, var(--mg-accent) 14%, var(--mg-raised));
+  background: transparent;
+}
+.mg-page[data-app-host=true][data-theme=dark] {
+  --mg-fallback: #162233; --mg-fallback-text: #edf5f1;
+  --mg-fallback-muted: #aec2b9; --mg-fallback-accent: #85dfbc;
 }
 </style>

@@ -4,6 +4,16 @@ const DB_NAME = 'mediagaps-preview-v1'
 const MAX_BYTES = 250000
 const MAX_AGE_MS = 6 * 60 * 60 * 1000
 
+export function isVirtualOrigin(location: Location) {
+  return location.hostname === 'plugin-shell.moviepilot.local' || location.protocol === 'mp-plugin:'
+}
+
+function previewKey(identity: string | null, scopeId?: string) {
+  if (!identity) return null
+  if (!isVirtualOrigin(window.location)) return identity
+  return scopeId ? JSON.stringify([identity, scopeId]) : null
+}
+
 function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1)
@@ -13,7 +23,8 @@ function database(): Promise<IDBDatabase> {
   })
 }
 
-export async function readCatalogPreview(scope: string | null): Promise<CatalogItem | null> {
+export async function readCatalogPreview(identity: string | null, scopeId?: string): Promise<CatalogItem | null> {
+  const scope = previewKey(identity, scopeId)
   if (!scope || typeof indexedDB === 'undefined') return null
   let db: IDBDatabase | undefined
   try {
@@ -24,11 +35,13 @@ export async function readCatalogPreview(scope: string | null): Promise<CatalogI
       request.onerror = () => reject(request.error)
     })
     if (!result || result.version !== 1 || Date.now() - result.savedAt > MAX_AGE_MS || !Array.isArray(result.catalog?.items)) return null
+    if (isVirtualOrigin(window.location) && result.catalog.scope_id !== scopeId) return null
     return { ...result.catalog, preview: true, preview_saved_at: result.savedAt }
   } catch { return null } finally { db?.close() }
 }
 
-export async function writeCatalogPreview(scope: string | null, catalog: CatalogItem) {
+export async function writeCatalogPreview(identity: string | null, catalog: CatalogItem) {
+  const scope = previewKey(identity, catalog.scope_id)
   if (!scope || typeof indexedDB === 'undefined' || !catalog.report) return
   let db: IDBDatabase | undefined
   try {
@@ -37,7 +50,7 @@ export async function writeCatalogPreview(scope: string | null, catalog: Catalog
       .filter(key => catalog.report[key] !== undefined).map(key => [key, catalog.report[key]]))
     const record = {
       version: 1, savedAt: Date.now(),
-      catalog: { generation: catalog.generation, report, summary: catalog.summary,
+      catalog: { scope_id: catalog.scope_id, generation: catalog.generation, report, summary: catalog.summary,
         libraries: Array.isArray(catalog.libraries) ? catalog.libraries : [],
         coverage: catalog.coverage, items, preview_total: (catalog.items || []).length },
     }

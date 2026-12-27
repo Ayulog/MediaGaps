@@ -65,7 +65,7 @@ export function normalizePreferences(value: unknown): CatalogPreferences {
     statusFilter,
     typeFilter: enumValue(v.typeFilter, ['all', 'movie', 'collection', 'tv'], 'all'),
     libraryFilter: lib || 'all',
-    gapFilter: enumValue(v.gapFilter, ['all', 'confirmed', 'unverified', 'verified'], 'all'),
+    gapFilter: enumValue(v.gapFilter, ['all', 'confirmed', 'unverified', 'verified', 'storage_pending'], 'all'),
     subscriptionFilter: enumValue(v.subscriptionFilter, ['all', 'none', 'partial', 'full'], 'all'),
     seasonGapFilter: enumValue(v.seasonGapFilter, ['all', 'whole', 'partial'], 'all'),
     yearMin: numberOrNull(v.yearMin, 1800, 2200), yearMax: numberOrNull(v.yearMax, 1800, 2200),
@@ -247,12 +247,18 @@ function aggregateSeasons(seasons: CatalogItem[], includeUpcoming = false): Cata
   const gaps = ordered.filter(s => gapCount(s, includeUpcoming) > 0)
   const eg = first.episode_group || ordered.find(s => s.episode_group)?.episode_group || null
   const egOverride = first.episode_group_override || ordered.find(s => s.episode_group_override)?.episode_group_override || null
+  const storagePendingCount = ordered.reduce((acc, s) => acc + Number(s.storage_pending_count || 0), 0)
+  const storageSyncState = ordered.some(s => s.storage_sync_state === 'timeout')
+    ? 'timeout'
+    : (storagePendingCount > 0 ? 'pending' : null)
   return {
     ...first, key: `tvgroup:${first.media_source || 'themoviedb'}:${first.media_id}`,
     original_title: first.original_title || ordered.find(s => s.original_title)?.original_title || null,
     ...(eg ? { episode_group: eg } : {}),
     ...(egOverride ? { episode_group_override: egOverride } : {}),
     isTvGroup: true, seasons: ordered, season: null, summary: sum,
+    storage_pending_count: storagePendingCount,
+    storage_sync_state: storageSyncState,
     actionable_targets: uniqueTargets(ordered.flatMap(s => s.actionable_targets || [])),
     future_actionable_targets: uniqueTargets(ordered.flatMap(s => s.future_actionable_targets || [])),
     subscription_ids: [...new Set(ordered.flatMap(s => s.subscription_ids || []))],
@@ -278,6 +284,8 @@ function movieUnit(movie: CatalogItem, collection: CatalogItem): CatalogItem {
     ...movie, media_type: 'movie', isMovieUnit: true, collection_key: collection.key,
     collection_title: collection.title, movies: [movie], actionable_targets: targets,
     future_actionable_targets: futureTargets,
+    storage_pending_count: movie.storage_state === 'present' && eligible && !movie.ignored ? 1 : 0,
+    storage_sync_state: movie.storage_sync_state || null,
     library_ids: libraryIds,
     subscriptions: movie.subscriptions || [],
     summary: { expected: eligible ? 1 : 0, owned, missing, unverified,
@@ -461,6 +469,7 @@ function matchingCollection(card: CatalogItem, p: CatalogPreferences, parsed: Pa
     if (p.gapFilter === 'confirmed' && state !== 'missing') return false
     if (p.gapFilter === 'unverified' && state !== 'unverified') return false
     if (p.gapFilter === 'verified' && state === 'unverified') return false
+    if (p.gapFilter === 'storage_pending' && m.storage_state !== 'present') return false
     if (p.subscriptionFilter === 'none' && hasSubscription) return false
     if (p.subscriptionFilter === 'full' && !hasSubscription) return false
     return true
@@ -487,8 +496,13 @@ function matchingCollection(card: CatalogItem, p: CatalogPreferences, parsed: Pa
     (m.eligibility === 'eligible' && ['missing', 'unverified'].includes(m.inventory_state))
     || (p.includeUpcoming && m.eligibility === 'future' && m.inventory_state !== 'owned')
   )
+  const storagePendingCount = movies.filter(m => m.storage_state === 'present' && m.eligibility === 'eligible' && !m.ignored).length
+  const storageSyncState = movies.some(m => m.storage_sync_state === 'timeout')
+    ? 'timeout'
+    : (storagePendingCount > 0 ? 'pending' : null)
   return {
     ...card, ...collectionOrdering(movies), movies, summary: totals, totalMovies: card.movies.length,
+    storage_pending_count: storagePendingCount, storage_sync_state: storageSyncState,
     actionable_targets: targets, future_actionable_targets: futureTargets,
     subscription_ids: [...new Set(movies.flatMap(m => m.subscription_ids || []))],
     subscriptions: uniqueSubscriptions(movies.flatMap(m => m.subscriptions || [])),
@@ -520,6 +534,7 @@ export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
     if (p.gapFilter === 'confirmed' && !(s.missing > 0)) continue
     if (p.gapFilter === 'unverified' && !(s.unverified > 0)) continue
     if (p.gapFilter === 'verified' && s.unverified > 0) continue
+    if (p.gapFilter === 'storage_pending' && !(Number(item.storage_pending_count || 0) > 0)) continue
     if (p.subscriptionFilter !== 'all' && subscriptionState(item) !== p.subscriptionFilter) continue
     if (p.seasonGapFilter !== 'all') {
       const seasons = item.isTvGroup ? item.seasons : [item]
@@ -600,12 +615,14 @@ function csvGapSummary(item: CatalogItem): string {
   if (item.media_type === 'tv') {
     const parts: string[] = []
     if ((item.missing_episodes || []).length) parts.push(`缺 ${csvEpRanges(item.missing_episodes)}`)
+    if ((item.storage_pending_episodes || []).length) parts.push(`存储待入库 ${csvEpRanges(item.storage_pending_episodes)}`)
     if ((item.unverified_episodes || []).length) parts.push(`待核实 ${csvEpRanges(item.unverified_episodes)}`)
     if ((item.future_episodes || []).length) parts.push(`未播 ${csvEpRanges(item.future_episodes)}`)
     return parts.join('; ') || '完整'
   }
   if (item.isMovieUnit) {
     if (item.eligibility === 'future') return `即将上映${item.date ? ` ${item.date}` : ''}`
+    if (item.storage_state === 'present') return '存储已有·待入库'
     if (item.inventory_state === 'missing') return '缺失'
     if (item.inventory_state === 'unverified') return '待核实'
     return '已拥有'

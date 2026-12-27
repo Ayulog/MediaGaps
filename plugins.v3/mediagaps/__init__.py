@@ -7,7 +7,7 @@ from .config import DEFAULTS, validate_config
 from .api import API
 from .adapters.host import (
     host_fingerprint, runtime_contract_check, list_emby_servers,
-    EmbyReadAdapter, MetadataReadAdapter, SubscriptionReadAdapter, SubscriptionCreateAdapter,
+    EmbyReadAdapter, EmbyRefreshAdapter, MetadataReadAdapter, SubscriptionReadAdapter, SubscriptionCreateAdapter,
 )
 from .domain.models import DomainError
 from .services.ledger import digest
@@ -15,15 +15,17 @@ from .services.coverage import SubscriptionCoverage
 from .services.notify import GapNotifier
 from .services.scanning import ScanService
 from .services.schedule import ScanScheduler
+from .services.storage_sync import StorageSyncService
+from .services.storage_verify import StorageVerifier
 from .services.target_refresh import TargetRefresh
 from .storage.store import Store
 
 
 class MediaGaps(_PluginBase):
     plugin_name = 'MediaGaps 媒体缺口'
-    plugin_desc = 'Emby 跨库库存核对与媒体缺口工作台；STRM 与本地统一识别，支持一键补缺与洗版'
+    plugin_desc = 'Emby 跨库库存核对与媒体缺口工作台；STRM 与本地统一识别，支持 115 存储核验自愈入库与一键补缺洗版'
     plugin_icon = 'Moviepilot_A.png'
-    plugin_version = '0.5.4'
+    plugin_version = '0.5.6'
     plugin_author = 'MediaGaps'
     author_url = 'https://github.com/Ayulog/MediaGaps'
     plugin_config_prefix = 'mediagaps_'
@@ -35,6 +37,9 @@ class MediaGaps(_PluginBase):
             server_name=self.config.get('emby_server', ''),
             excluded_library_ids=self.config.get('excluded_libraries') or (),
         )
+
+    def _emby_refresh_factory(self):
+        return EmbyRefreshAdapter(server_name=self.config.get('emby_server', ''))
 
     def _send_notification(self, title, text):
         from app.schemas.types import NotificationType
@@ -106,21 +111,35 @@ class MediaGaps(_PluginBase):
                     poll_state['reconcile_required'] = {'required': False, 'reason': 'STALE_FLAG_REPAIRED'}
                     tx.put('state', 'poll_state', poll_state)
             self.notifier = GapNotifier(self.store, self.config, send_fn=self._send_notification)
+            self.storage_verifier = StorageVerifier(self.store, self.config)
+            self.storage_sync = StorageSyncService(
+                self.store, self.config, emby_refresh_factory=self._emby_refresh_factory,
+            )
             self.scanner = ScanService(
                 self.store, self._emby_factory, MetadataReadAdapter, self.config, self.context,
                 lambda: self._stopped or token is not self._runtime_token,
                 notifier=self.notifier,
+                storage_verifier=self.storage_verifier,
+                storage_sync=self.storage_sync,
             )
             stage = time.perf_counter()
             self.scanner.recover()
             self.scanner.withdraw_legacy_proof()
             self.startup_timings['scan_recover_ms'] = int((time.perf_counter() - stage) * 1000)
             logger.info(f'[MediaGaps] startup scan_recover_ms={self.startup_timings["scan_recover_ms"]}')
-            self.scheduler = ScanScheduler(self.scanner)
             self.target_refresh = TargetRefresh(
                 self.store, self._emby_factory, self.context,
                 multi_episode_limit=self.config['multi_episode_limit'],
                 strict_identity_scope=self.config.get('strict_identity_scope', True),
+                storage_verifier=self.storage_verifier,
+                storage_sync=self.storage_sync,
+                config=self.config,
+            )
+            self.scheduler = ScanScheduler(
+                self.scanner,
+                storage_sync=self.storage_sync,
+                target_refresh=self.target_refresh,
+                on_catalog_changed=self.invalidate_catalog_cache,
             )
             self.coverage = SubscriptionCoverage(
                 SubscriptionReadAdapter(), store=self.store,
@@ -179,7 +198,17 @@ class MediaGaps(_PluginBase):
                 busy = any(t.get('state') in ('QUEUED', 'RUNNING') for t in tasks)
         except Exception:
             return 30
-        return 1 if busy else 30
+        if busy:
+            return 1
+        storage_sync = getattr(self, 'storage_sync', None)
+        if storage_sync is not None:
+            try:
+                due_delay = storage_sync.next_recheck_delay_seconds()
+                if due_delay is not None:
+                    return max(1, min(30, int(due_delay)))
+            except Exception:
+                pass
+        return 30
 
     def ensure_scheduled(self):
         if self._stopped:

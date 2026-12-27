@@ -48,13 +48,13 @@ const vueSfcPlugin = {
 
 const filename = path.join(root, 'src/AppPage.vue')
 const output = await esbuild.build({
-  entryPoints: [filename],
+  stdin: { contents: "export { default } from './AppPage.vue'; export { default as Config } from './Config.vue'", resolveDir: path.dirname(filename) },
   bundle: true, format: 'esm', platform: 'browser', external: ['vue'], write: false,
   plugins: [vueSfcPlugin],
 })
 const temporary = path.join(root, `.dom-test-AppPage-${process.pid}.mjs`)
 await writeFile(temporary, output.outputFiles[0].text)
-const Component = (await import(pathToFileURL(temporary).href)).default
+const { default: Component, Config } = await import(pathToFileURL(temporary).href)
 const style = document.createElement('style')
 style.textContent = collectedStyles.join('\n')
 document.head.append(style)
@@ -123,7 +123,7 @@ function mount(handlers = {}) {
       throw new Error(`Unexpected PUT ${route}`)
     },
     async post(url, body, options) {
-      const route = url.split('/v1/')[1]; calls.push(['post', route, body, options])
+      const route = url.split('/v1/')[1] ?? url; calls.push(['post', route, body, options])
       if (handlers.post) return handlers.post(route, body, options)
       throw new Error(`Unexpected POST ${route}`)
     },
@@ -133,7 +133,7 @@ function mount(handlers = {}) {
       throw new Error(`Unexpected DELETE ${route}`)
     },
   }
-  const app = createApp(Component, { pluginId: 'MediaGaps', api })
+  const app = createApp(handlers.component || Component, { pluginId: 'MediaGaps', api, hostSdk: handlers.sdk })
   app.mount(document.querySelector('#test-app'))
   mounted = { app, calls, element: document.querySelector('#test-app') }
   return mounted
@@ -636,6 +636,233 @@ try {
     assert.match(mounted.element.textContent, /已锁定剧集组：Netflix \(Parts\)/)
     await click('解除锁定')
     assert.equal(deletedOverride, '71446')
+  })
+
+  window.happyDOM.setURL('https://plugin-shell.moviepilot.local/')
+  window.happyDOM.setInnerWidth(360)
+  document.documentElement.dataset.mpShellPlatform = 'android'
+  const mobileCatalog = { ...synthetic(2), scope_id: 'scope-a', etag: 'initial' }
+  mobileCatalog.items[0].subscription_ids = [42]
+  mobileCatalog.items[0].subscriptions = [{ id: 42, state: 'R' }]
+  const messages = [], shares = [], copies = [], managed = [], confirmations = [], saves = []
+  let back, updateTheme, closed = 0, approved = false, shareMode = 'opened'
+  const sdk = {
+    environment: {
+      getSnapshot: () => ({ user: { id: 81 }, theme: 'light' }),
+      subscribe(fn) { updateTheme = fn; return () => { updateTheme = undefined } },
+    },
+    navigation: {
+      onBack(fn) { back = fn; return () => { back = undefined } },
+      close() { closed++ },
+    },
+    native: { device: {
+      async share(file) {
+        shares.push(file)
+        if (shareMode === 'unsupported') throw Object.assign(new Error('分享不可用'), { code: 'UNSUPPORTED' })
+        return { outcome: shareMode, shared: false }
+      },
+      async copyText(text) { copies.push(text) },
+    } },
+    ui: {
+      toast: { info: text => messages.push(text), success: text => messages.push(text), error: text => messages.push(text) },
+      confirm: async options => { confirmations.push(options); return approved },
+    },
+    subscriptions: {
+      create: async () => ({ success: true, status: 'opened' }),
+      manage: async req => { managed.push(req.action); return { success: true, status: 'opened' } },
+    },
+    preferences: {
+      get: async key => key === 'preferences_v2' ? { viewMode: 'list', namespace: 'server-a', scopeId: 'scope-a' } : null,
+      set: async (key, value) => saves.push([key, value]),
+    },
+  }
+  const appHandlers = {
+    sdk,
+    get(route) {
+      if (route.startsWith('reports/catalog')) return envelope(mobileCatalog)
+      if (route.startsWith('reports/groups/')) return envelope({ rows: [{ episode: 8 }] })
+      if (route === 'diagnostics/bundle') return envelope({ label: '诊断测试' })
+    },
+    post(route) {
+      if (route === 'subscribe/search/42') return { success: true, message: '服务端已受理' }
+      if (route === 'cache/cleanup') return envelope({ kept: 5 })
+      throw new Error('unexpected ' + route)
+    },
+  }
+  await check('App toolbar, theme, preferences and synchronous back stack', async () => {
+    mount(appHandlers)
+    await settle()
+    const page = mounted.element.querySelector('.mg-page')
+    assert.equal(page.dataset.appHost, 'true')
+    assert.equal(page.dataset.theme, 'light')
+    updateTheme({ theme: { dark: true } })
+    await settle()
+    assert.equal(page.dataset.theme, 'dark')
+    assert.ok(page.querySelector('.mg-card.is-list'))
+    await click('▦ 海报')
+    await click('筛选')
+    page.querySelector('.mg-check input').click()
+    await click('详情', page.querySelector('.mg-card'))
+    page.querySelector('.mg-season-row').click()
+    await settle()
+    assert.ok(page.querySelector('.mg-episode'))
+    assert.equal(back(), true)
+    await settle()
+    assert.equal(page.querySelectorAll('.mg-season-row').length, 2)
+    page.querySelector('.mg-season-row').click()
+    await settle()
+    await click('← 全部季')
+    assert.ok(page.querySelector('.mg-season-row'))
+    assert.equal(back(), true)
+    await settle()
+    assert.equal(page.querySelector('.mg-dialog-body'), null)
+    assert.ok(page.querySelector('.mg-filter-panel.is-expanded'))
+    assert.equal(back(), true)
+    await settle()
+    assert.ok(page.querySelector('.mg-batch-bar'))
+    assert.equal(page.querySelector('.mg-filter-panel.is-expanded'), null)
+    await click('已忽略')
+    assert.equal(back(), true)
+    await settle()
+    assert.ok(page.querySelector('.mg-ignore-section'))
+    assert.equal(back(), true)
+    await settle()
+    assert.ok(page.querySelector('.mg-card'))
+    assert.equal(page.querySelector('.mg-batch-bar'), null)
+    assert.equal(back(), false)
+    await click('←')
+    assert.equal(closed, 1)
+    await new Promise(resolve => setTimeout(resolve, 275))
+    assert.equal(saves.at(-1)[0], 'preferences_v2')
+    assert.equal(saves.at(-1)[1].viewMode, 'grid')
+    assert.match(localStorage.key(0), /server-a/)
+  })
+
+  await check('App search posts once, navigation refreshes on return and toasts do not duplicate', async () => {
+    mount(appHandlers)
+    await settle()
+    const count = () => mounted.calls.filter(c => c[1].startsWith('reports/catalog')).length
+    await click('立即搜索')
+    assert.deepEqual(managed, [])
+    assert.equal(mounted.calls.filter(c => c[1] === 'subscribe/search/42').length, 1)
+    assert.equal(messages.at(-1), '服务端已受理')
+    assert.equal(mounted.element.querySelector('.mg-toast'), null)
+    const before = count()
+    await click('管理订阅')
+    assert.deepEqual(managed, ['edit'])
+    assert.equal(count(), before)
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(count(), before + 1)
+    await click('MP 订阅')
+    assert.equal(count(), before + 1)
+    window.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(count(), before + 2)
+  })
+
+  await check('App file sharing, unsupported fallback and explicit cleanup consent', async () => {
+    await click('筛选')
+    await click('导出清单')
+    assert.match(shares[0].fileName, /[.]csv$/)
+    assert.equal(shares[0].mimeType, 'text/csv')
+    assert.match(Buffer.from(shares[0].base64, 'base64').toString(), /示例剧集/)
+    assert.equal(messages.at(-1), '已打开系统分享面板')
+    await click('扫描与设置')
+    await click('导出诊断包')
+    assert.equal(shares[1].mimeType, 'application/json')
+    const json = Buffer.from(shares[1].base64, 'base64').toString()
+    assert.equal(JSON.parse(json).label, '诊断测试')
+    shareMode = 'cancelled'
+    await click('导出诊断包')
+    assert.equal(messages.at(-1), '已取消分享')
+    assert.deepEqual(copies, [])
+    shareMode = 'unsupported'
+    await click('导出诊断包')
+    assert.deepEqual(copies, [json])
+    assert.equal(messages.at(-1), '已复制到系统剪贴板')
+    await click('清理旧报告代')
+    assert.equal(confirmations[0].type, 'warn')
+    assert.equal(mounted.calls.some(c => c[1] === 'cache/cleanup'), false)
+    approved = true
+    await click('清理旧报告代')
+    assert.equal(mounted.calls.filter(c => c[1] === 'cache/cleanup').length, 1)
+    assert.equal(mounted.element.querySelector('.mg-toast'), null)
+  })
+
+  await check('App handles server rejection and oversized files without reporting success', async () => {
+    const before = shares.length
+    mount({ sdk,
+      get: route => route === 'diagnostics/bundle' ? envelope({ large: '测'.repeat(5 * 1024 * 1024) }) : appHandlers.get(route),
+      post: () => ({ success: false, message: '搜索被拒绝' }),
+    })
+    await settle()
+    await click('立即搜索')
+    assert.equal(messages.at(-1), '搜索被拒绝')
+    await click('扫描与设置')
+    await click('导出诊断包')
+    assert.match(messages.at(-1), /15 MiB/)
+    assert.equal(shares.length, before)
+    assert.equal(copies.length, 1)
+  })
+
+  await check('App config shares host theme and disposes navigation listener', async () => {
+    mount({ component: Config, sdk })
+    await settle()
+    assert.equal(back, undefined)
+    const config = mounted.element.querySelector('.mg-config')
+    assert.equal(config.dataset.appHost, 'true')
+    assert.equal(config.dataset.theme, 'light')
+    updateTheme({ theme: 'dark' })
+    await settle()
+    assert.equal(config.dataset.theme, 'dark')
+    assert.equal(config.querySelector('input[type=number]').getAttribute('inputmode'), 'numeric')
+    await click('关闭')
+    assert.equal(closed, 2)
+  })
+
+  await check('virtual origin previews require matching server, user and scope even on reused WebViews', async () => {
+    const records = new Map()
+    const request = result => {
+      const req = { result }
+      queueMicrotask(() => req.onsuccess())
+      return req
+    }
+    globalThis.indexedDB = { open: () => request({
+      close() {},
+      transaction() {
+        const tx = { objectStore: () => ({
+          get: key => request(records.get(key)),
+          put(value, key) { records.set(key, value); queueMicrotask(() => tx.oncomplete()) },
+        }) }
+        return tx
+      },
+    }) }
+    mount(appHandlers)
+    await settle()
+    await new Promise(resolve => setTimeout(resolve, 275))
+    assert.equal(records.size, 1)
+    const pending = deferred()
+    async function preview(namespace, scopeId, user = 81) {
+      mount({
+        sdk: { ...sdk, preferences: { get: async () => ({ namespace, scopeId }) },
+          environment: { getSnapshot: () => ({ user: { id: user } }) } },
+        get: route => route === 'reports/catalog' ? pending.promise : undefined,
+      })
+      await settle()
+      return Boolean(mounted.element.querySelector('.mg-card'))
+    }
+    assert.equal(await preview('server-a', 'scope-a'), true)
+    assert.equal(await preview('server-b', 'scope-a'), false)
+    assert.equal(await preview('server-a', 'scope-b'), false)
+    assert.equal(await preview('server-a', 'scope-a', 82), false)
+    assert.equal(await preview('server-a', ''), false)
+    records.values().next().value.catalog.scope_id = 'tampered'
+    assert.equal(await preview('server-a', 'scope-a'), false)
+    pending.resolve(envelope(mobileCatalog))
+    await settle()
+    delete globalThis.indexedDB
   })
 
   console.log(JSON.stringify({ kind: 'offline_mounted_vue_dom', real_browser_paint: false,

@@ -11,7 +11,7 @@ except Exception:  # unit-test/offline imports
 from ..domain.models import (TitleKey, Unit, build_inventory, DomainError, title_from_provider,
     extract_tmdb_ids, is_countable_episode,
     supports_implicit_nonvirtual, tmdb_season_numbers, season_mismatch_diagnostics)
-from ..domain.gaps import report_units, summary
+from ..domain.gaps import report_units, summary, compile_rules
 from .ledger import utcnow
 from .polling import validate_page, enqueue_dirty, advance_watermark
 from .cache import MetadataCache
@@ -27,10 +27,12 @@ class ScanService:
     MAX_LOCAL_STEPS_PER_TICK = 500
 
     def __init__(self, store, emby_factory, metadata_factory, config, context,
-                 stopped=lambda: False, notifier=None):
+                 stopped=lambda: False, notifier=None, storage_verifier=None, storage_sync=None):
         self.store, self.emby_factory, self.metadata_factory = store, emby_factory, metadata_factory
         self.config, self.context, self.stopped = config, context, stopped
         self.notifier = notifier
+        self.storage_verifier = storage_verifier
+        self.storage_sync = storage_sync
         self.cache = MetadataCache(store, max_bytes=self.config.get('cache_size_mib', 256) * 1024 * 1024)
 
     def _multi_ep_limit(self):
@@ -731,7 +733,8 @@ class ScanService:
         task['updated_at'] = utcnow()
         if task.get('state') in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
             for transient_key in ('poll_seen', 'poll_series', 'dirty_old_groups', 'dirty_new_groups',
-                                  'metadata_enqueued', 'episode_group_titles', 'superseded_groups'):
+                                  'metadata_enqueued', 'episode_group_titles', 'superseded_groups',
+                                  'storage_queue'):
                 task.pop(transient_key, None)
         with self.store.transaction() as tx:
             current = tx.get('tasks', task['id'])
@@ -995,6 +998,12 @@ class ScanService:
                         gval = self.store.get('groups:' + gen, gkey)
                         if gval is not None:
                             new_groups[gkey] = gval
+                if self.config.get('storage_verify_enabled') and self.storage_verifier is not None and new_groups:
+                    self._apply_storage_verify_to_groups(sub_task, title_key, list(new_groups.keys()))
+                    for gkey in list(new_groups.keys()):
+                        refreshed = self.store.get('groups:' + gen, gkey)
+                        if refreshed is not None:
+                            new_groups[gkey] = refreshed
                 for gkey, gval in new_groups.items():
                     task.setdefault('dirty_new_groups', {})[gkey] = gval
             except Exception as exc:
@@ -1055,12 +1064,160 @@ class ScanService:
         task['not_before'] = 0
         return False
 
+    def _build_storage_verify_queue(self, task):
+        gen = task['generation']
+        compiled = compile_rules(self.store.list_all('rules'))
+        group_ignored = compiled.collection | compiled.season
+        by_title = {}
+        for grp in self.store.list_all('groups:' + gen):
+            if grp.get('historical'):
+                continue
+            gkey = grp.get('key', '')
+            if gkey in group_ignored:
+                continue
+            for row in grp.get('rows') or ():
+                if row.get('eligibility') != 'eligible' or row.get('inventory_state') not in ('missing', 'unverified'):
+                    continue
+                if compiled.is_row_ignored(row, gkey):
+                    continue
+                src = row.get('media_source') or 'themoviedb'
+                mtype = row.get('media_type')
+                mid = str(row.get('media_id') or '')
+                if mtype and mid:
+                    tkey = f'{src}:{mtype}:{mid}'
+                    by_title.setdefault(tkey, set()).add(gkey)
+        return [{'title_key': tk, 'group_keys': sorted(gkeys)} for tk, gkeys in sorted(by_title.items())]
+
+    def _apply_storage_verify_to_groups(self, task, title_key, group_keys):
+        if not self.storage_verifier or not group_keys:
+            return {'network_calls': 0, 'matched': 0}
+        gen = task['generation']
+        inv_gen = task.get('inventory_generation', gen)
+        compiled = compile_rules(self.store.list_all('rules'))
+        group_ignored = compiled.collection | compiled.season
+        candidate_rows = []
+        title_meta = None
+        for gkey in group_keys:
+            if gkey in group_ignored:
+                continue
+            grp = self.store.get('groups:' + gen, gkey)
+            if not grp or grp.get('historical'):
+                continue
+            for row in grp.get('rows') or ():
+                if row.get('eligibility') != 'eligible' or row.get('inventory_state') not in ('missing', 'unverified'):
+                    continue
+                if compiled.is_row_ignored(row, gkey):
+                    continue
+                row_tkey = f"{row.get('media_source') or 'themoviedb'}:{row.get('media_type')}:{row.get('media_id')}"
+                if row_tkey != title_key:
+                    continue
+                candidate_rows.append(row)
+                if title_meta is None:
+                    mtype = row.get('media_type')
+                    title_meta = {
+                        'media_source': row.get('media_source') or 'themoviedb',
+                        'media_type': mtype,
+                        'media_id': str(row.get('media_id') or ''),
+                        'title': grp.get('title') or row.get('title') or '',
+                        'original_title': grp.get('original_title') or row.get('original_title'),
+                        'year': row.get('series_year') if mtype == 'tv' else row.get('year'),
+                    }
+        if not candidate_rows or title_meta is None:
+            return {'network_calls': 0, 'matched': 0}
+
+        res = self.storage_verifier.verify_missing_units(title_key, title_meta, candidate_rows, force_refresh=False)
+        matched = res.get('matched_units') or {}
+        errored = res.get('status') in ('rate_limited', 'error')
+        candidate_keys = {r['key'] for r in candidate_rows}
+        verified = task['kind'] == 'target_refresh' and bool(task.get('negative_evidence'))
+        sync_by_group = {}
+        with self.store.transaction() as tx:
+            for gkey in group_keys:
+                grp = tx.get('groups:' + gen, gkey)
+                if not grp:
+                    continue
+                ledger = tx.get('storage_sync', gkey) or {}
+                timed_out_keys = set(ledger.get('unit_keys') or ()) if ledger.get('state') == 'timeout' else set()
+                changed = False
+                for row in grp.get('rows') or ():
+                    rk = row.get('key')
+                    if rk not in candidate_keys:
+                        continue
+                    if rk in matched:
+                        info = matched[rk]
+                        f = info['file']
+                        is_timeout = rk in timed_out_keys
+                        row['inventory_state'] = 'unverified'
+                        row['storage_state'] = 'present'
+                        row['diagnostic_codes'] = ['STORAGE_SYNC_TIMEOUT'] if is_timeout else ['STORAGE_PRESENT_PENDING_SYNC']
+                        row['absence_evidence'] = None
+                        row['version_count'] = None
+                        row['storage_evidence'] = {
+                            'storage': info['storage'],
+                            'path': f.get('path'),
+                            'name': f.get('name'),
+                            'size': f.get('size'),
+                            'source': info.get('source'),
+                            'observed_at': info.get('observed_at'),
+                            'sync_status': 'timeout' if is_timeout else 'pending',
+                        }
+                        changed = True
+                        if not is_timeout:
+                            sync_by_group.setdefault(gkey, []).append(dict(info, unit_key=rk, group_key=gkey))
+                    elif errored and row.get('inventory_state') == 'missing':
+                        row['inventory_state'] = 'unverified'
+                        row['diagnostic_codes'] = ['STORAGE_VERIFY_PENDING']
+                        row['absence_evidence'] = None
+                        row['version_count'] = None
+                        changed = True
+                if changed:
+                    grp['summary'] = summary(
+                        grp['rows'],
+                        metadata_complete=not bool(grp.get('metadata_stale')),
+                        inventory_complete=verified,
+                    )
+                    tx.put('groups:' + gen, gkey, grp)
+
+        if self.storage_sync is not None and self.config.get('storage_auto_sync', True) and sync_by_group:
+            series_ids = []
+            if title_meta['media_type'] == 'tv':
+                tdoc = self.store.get('title_items:' + inv_gen, title_key, {'items': []}) or {'items': []}
+                series_ids = sorted({str(it['Id']) for it in (tdoc.get('items') or ()) if it.get('Type') == 'Series' and it.get('Id')})
+            for gkey, items in sync_by_group.items():
+                try:
+                    self.storage_sync.sync_group_items(gkey, items, series_ids=series_ids, manual=False)
+                except Exception as exc:
+                    logger.warning(f'[MediaGaps] auto storage_sync failed group={gkey} err={type(exc).__name__}')
+
+        return {'network_calls': int(res.get('network_calls', 0)), 'matched': len(matched)}
+
+    def _step_storage_verify(self, task):
+        queue = task.get('storage_queue') or []
+        if not queue:
+            task['phase'] = 'recheck_final_server'
+            task['not_before'] = 0
+            return False
+        work = queue.pop(0)
+        res = self._apply_storage_verify_to_groups(task, work['title_key'], work.get('group_keys') or ())
+        task['storage_done'] = int(task.get('storage_done', 0)) + 1
+        if not queue:
+            task['phase'] = 'recheck_final_server'
+        calls = int(res.get('network_calls', 0))
+        if calls > 0:
+            task['requests'] += calls
+            task['not_before'] = time.time() + 0.5
+            return True
+        task['not_before'] = 0
+        return False
+
     def _step(self, task):
         phase = task['phase']
         if phase == 'dirty_step':
             return self._step_dirty(task)
         if phase == 'dirty_finish':
             return self._finish_dirty(task)
+        if phase == 'storage_verify':
+            return self._step_storage_verify(task)
         if phase.startswith('recheck_'):
             TargetRecheck(self).step(task)
             task['not_before'] = time.time() + (60.0 / self.config['emby_rpm'])
@@ -1358,7 +1515,16 @@ class ScanService:
                 self._rebuild_group_from_existing(task, group, current_titles)
             task['rebuild_offset'] += len(groups)
             if len(groups) < 100:
-                task['phase'] = 'recheck_final_server' if task['kind'] == 'target_refresh' else 'publish'
+                if (task['kind'] == 'target_refresh'
+                        and self.config.get('storage_verify_enabled')
+                        and self.storage_verifier is not None):
+                    queue = self._build_storage_verify_queue(task)
+                    task['storage_queue'] = queue
+                    task['storage_done'] = 0
+                    task['storage_total'] = len(queue)
+                    task['phase'] = 'storage_verify' if queue else 'recheck_final_server'
+                else:
+                    task['phase'] = 'recheck_final_server' if task['kind'] == 'target_refresh' else 'publish'
             task['not_before'] = 0
             return False
         elif phase == 'metadata':

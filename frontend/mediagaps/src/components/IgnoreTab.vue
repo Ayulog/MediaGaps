@@ -163,4 +163,14 @@ function seasonEpLabel(rule: any): string {
   background: var(--mg-raised); border: 1px solid var(--mg-border); color: var(--mg-text);
 }
 .mg-muted, .mg-rule-target, .mg-rule-reason { color: var(--mg-muted); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .mg-search-row { gap: 8px; }
+  .mg-search-row > button, .mg-search-row select { flex: auto; max-width: 100%; min-height: 40px; }
+  .mg-rule { gap: 8px; padding: 9px; overflow-wrap: anywhere; }
+  .mg-check { width: 34px; height: 34px; }
+  .mg-rule button { min-height: 40px; }
+}
+@media (pointer: coarse) {
+  .mg-ignore-section input, .mg-ignore-section select { font-size: 16px; }
+}
 </style>

@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, inject, onMounted, onUnmounted } from 'vue'
+import { closeHost, hostEnvironment } from './host-bridge'
 
-const props = defineProps<{ initialConfig?: Record<string, any> }>()
+const props = defineProps<{ initialConfig?: Record<string, any>; hostSdk?: any; pluginId?: string }>()
 const emit = defineEmits(['save', 'close'])
 
 const rootEl = ref<HTMLElement | null>(null)
-const theme = ref<'light' | 'dark'>('light')
-let observer: MutationObserver | undefined
+const sdk = inject<any>('moviepilot:sdk', null) || props.hostSdk
+const { isAppHost, platform, theme, observe } = hostEnvironment(sdk, rootEl)
+function close() {
+  if (isAppHost) void closeHost(sdk, () => emit('close'))
+  else emit('close')
+}
 
 const config = ref<any>({
   enabled: false,
@@ -35,6 +40,21 @@ const config = ref<any>({
   multi_episode_limit: 100,
   time_slice_seconds: 30,
   mp_overlay_ttl_seconds: 60,
+  storage_verify_enabled: false,
+  storage_type: 'u115',
+  storage_auto_sync: true,
+  storage_sync_mode: 'cms_native',
+  storage_cache_ttl_minutes: 30,
+  sync_recheck_delay_seconds: 45,
+  sync_emby_refresh: true,
+  cms_base_url: '',
+  cms_username: '',
+  cms_password: '',
+  cms_api_token: '',
+  strm_cloud_prefix: '/影视',
+  strm_local_root: '',
+  strm_url_template: '',
+  sync_webhook_url: '',
   ...props.initialConfig,
 })
 
@@ -43,7 +63,7 @@ const NUMERIC_DEFAULTS: Record<string, number> = {
   tmdb_rpm: 30, tmdb_concurrency: 2, poll_minutes: 15, poll_overlap_minutes: 5,
   reconcile_cycle_days: 7, cache_size_mib: 256, keep_generations: 5,
   idempotency_keep_days: 7, multi_episode_limit: 100, time_slice_seconds: 30,
-  mp_overlay_ttl_seconds: 60,
+  mp_overlay_ttl_seconds: 60, storage_cache_ttl_minutes: 30, sync_recheck_delay_seconds: 45,
 }
 
 function onSave() {
@@ -56,32 +76,16 @@ function onSave() {
   emit('save', config.value)
 }
 
-function detectTheme() {
-  const hostDark = rootEl.value?.closest('.v-theme--dark')
-  const hostLight = rootEl.value?.closest('.v-theme--light')
-  theme.value = hostDark ? 'dark' : hostLight ? 'light'
-    : (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-}
-
-onMounted(() => {
-  detectTheme()
-  if (typeof MutationObserver !== 'undefined') {
-    observer = new MutationObserver(() => detectTheme())
-    let node = rootEl.value?.parentElement
-    while (node) {
-      observer.observe(node, { attributes: true, attributeFilter: ['class'] })
-      node = node.parentElement
-    }
-  }
-})
-
-onUnmounted(() => { observer?.disconnect() })
+let cleanup: (() => void) | undefined
+onMounted(() => { cleanup = observe() })
+onUnmounted(() => cleanup?.())
 </script>
 
 <template>
-  <section ref="rootEl" class="mg-config" :data-theme="theme">
-    <h2>MediaGaps 设置 <small>0.5.4</small></h2>
-    <p class="mg-lead">支持 Emby 4.8+ 媒体库缺口核对；启用后请在媒体缺口页面点击“首次扫描”。多 Emby 服务器及排除媒体库可在插件页面“扫描与设置”中选择。</p>
+  <section ref="rootEl" class="mg-config" :data-theme="theme" :data-app-host="isAppHost" :data-platform="platform">
+    <button v-if="isAppHost" type="button" class="mg-close" aria-label="关闭设置" @click="close">关闭</button>
+    <h2>MediaGaps 设置 <small>0.5.6</small></h2>
+    <p class="mg-lead">支持 Emby 4.8+ 媒体库缺口核对与 115 存储自愈入库；多 Emby 选择、排除库与 CMS / STRM 同步参数可在插件页面“扫描与设置”中详细配置。</p>
 
     <div class="mg-config-checks">
       <label><input v-model="config.enabled" type="checkbox"> 启用插件</label>
@@ -90,6 +94,7 @@ onUnmounted(() => { observer?.disconnect() })
       <label><input v-model="config.poll_incremental" type="checkbox"> 启用增量轮询</label>
       <label><input v-model="config.strict_identity_scope" type="checkbox"> 严格未识别阻断</label>
       <label><input v-model="config.use_episode_groups" type="checkbox"> 启用剧集组自动对齐</label>
+      <label><input v-model="config.storage_verify_enabled" type="checkbox"> 扫描缺口时核验网盘存储（115 已有则自动触发同步入库，详细参数在“扫描与设置”中配置）</label>
       <label><input v-model="config.notify_new_gaps" type="checkbox"> 发现新增确定缺口时发送 MoviePilot 通知（首扫不推，尊重静默时段）</label>
     </div>
 
@@ -97,21 +102,21 @@ onUnmounted(() => { observer?.disconnect() })
       <label>目标 Emby 服务器名 <input v-model="config.emby_server" placeholder="留空自动选择"></label>
       <label>时区 <input v-model="config.timezone"></label>
       <label>静默时段 <input v-model="config.quiet_hours" placeholder="例如 23:00-07:00"></label>
-      <label>电影缓冲天数 <input v-model.number="config.movie_buffer_days" type="number" min="0" max="30"></label>
-      <label>剧集缓冲天数 <input v-model.number="config.tv_buffer_days" type="number" min="0" max="30"></label>
-      <label>Emby 页大小 <input v-model.number="config.emby_page_size" type="number" min="100" max="500"></label>
-      <label>Emby 请求/分钟 <input v-model.number="config.emby_rpm" type="number" min="1" max="60"></label>
-      <label>TMDB 请求/分钟 <input v-model.number="config.tmdb_rpm" type="number" min="10" max="120"></label>
-      <label>TMDB 并发 <input v-model.number="config.tmdb_concurrency" type="number" min="1" max="4"></label>
-      <label>轮询间隔（分钟） <input v-model.number="config.poll_minutes" type="number" min="5" max="1440"></label>
-      <label>轮询重叠（分钟） <input v-model.number="config.poll_overlap_minutes" type="number" min="0" max="120"></label>
-      <label>对账周期（天） <input v-model.number="config.reconcile_cycle_days" type="number" min="1" max="30"></label>
-      <label>缓存上限（MiB） <input v-model.number="config.cache_size_mib" type="number" min="16" max="1024"></label>
-      <label>保留报告代 <input v-model.number="config.keep_generations" type="number" min="2" max="10"></label>
-      <label>幂等保留（天） <input v-model.number="config.idempotency_keep_days" type="number" min="1" max="90"></label>
-      <label>跨集上限 <input v-model.number="config.multi_episode_limit" type="number" min="1" max="500"></label>
-      <label>时间片（秒） <input v-model.number="config.time_slice_seconds" type="number" min="5" max="300"></label>
-      <label>宿主状态缓存（秒） <input v-model.number="config.mp_overlay_ttl_seconds" type="number" min="0" max="600"></label>
+      <label>电影缓冲天数 <input v-model.number="config.movie_buffer_days" type="number" inputmode="numeric" min="0" max="30"></label>
+      <label>剧集缓冲天数 <input v-model.number="config.tv_buffer_days" type="number" inputmode="numeric" min="0" max="30"></label>
+      <label>Emby 页大小 <input v-model.number="config.emby_page_size" type="number" inputmode="numeric" min="100" max="500"></label>
+      <label>Emby 请求/分钟 <input v-model.number="config.emby_rpm" type="number" inputmode="numeric" min="1" max="60"></label>
+      <label>TMDB 请求/分钟 <input v-model.number="config.tmdb_rpm" type="number" inputmode="numeric" min="10" max="120"></label>
+      <label>TMDB 并发 <input v-model.number="config.tmdb_concurrency" type="number" inputmode="numeric" min="1" max="4"></label>
+      <label>轮询间隔（分钟） <input v-model.number="config.poll_minutes" type="number" inputmode="numeric" min="5" max="1440"></label>
+      <label>轮询重叠（分钟） <input v-model.number="config.poll_overlap_minutes" type="number" inputmode="numeric" min="0" max="120"></label>
+      <label>对账周期（天） <input v-model.number="config.reconcile_cycle_days" type="number" inputmode="numeric" min="1" max="30"></label>
+      <label>缓存上限（MiB） <input v-model.number="config.cache_size_mib" type="number" inputmode="numeric" min="16" max="1024"></label>
+      <label>保留报告代 <input v-model.number="config.keep_generations" type="number" inputmode="numeric" min="2" max="10"></label>
+      <label>幂等保留（天） <input v-model.number="config.idempotency_keep_days" type="number" inputmode="numeric" min="1" max="90"></label>
+      <label>跨集上限 <input v-model.number="config.multi_episode_limit" type="number" inputmode="numeric" min="1" max="500"></label>
+      <label>时间片（秒） <input v-model.number="config.time_slice_seconds" type="number" inputmode="numeric" min="5" max="300"></label>
+      <label>宿主状态缓存（秒） <input v-model.number="config.mp_overlay_ttl_seconds" type="number" inputmode="numeric" min="0" max="600"></label>
     </div>
 
     <p v-if="(config.excluded_libraries || []).length" class="mg-note">
@@ -120,7 +125,7 @@ onUnmounted(() => { observer?.disconnect() })
     <p class="mg-note">扫描仅只读核对库存；只有主动点击补缺或洗版才会创建订阅。</p>
     <div class="mg-actions">
       <button type="button" class="mg-primary" @click="onSave">保存设置</button>
-      <button type="button" @click="emit('close')">关闭</button>
+      <button type="button" @click="close">关闭</button>
     </div>
   </section>
 </template>
@@ -154,5 +159,33 @@ onUnmounted(() => { observer?.disconnect() })
   border-radius: 8px; color: var(--mg-text); background: var(--mg-surface); cursor: pointer;
 }
 .mg-config button:hover { border-color: var(--mg-accent); }
-.mg-config .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; font-weight: 700; }
+.mg-config .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: var(--mg-on-primary, #fff); font-weight: 700; }
+.mg-config[data-app-host=true] {
+  --mg-bg: transparent;
+  --mg-surface: var(--mp-surface-glass, var(--mg-fallback, #fff));
+  --mg-raised: var(--mp-surface-elevated, var(--mg-fallback, #f8fbfa));
+  --mg-border: var(--mp-surface-border, #82918b55);
+  --mg-text: var(--mp-text-primary, var(--mg-fallback-text, #17332b));
+  --mg-muted: var(--mp-text-secondary, var(--mg-fallback-muted, #536c62));
+  --mg-accent: var(--mp-accent, var(--mg-fallback-accent, #176d58));
+  --mg-primary: var(--mp-accent, #247867);
+  --mg-on-primary: var(--mp-on-accent, #fff);
+  --mg-accent-soft: color-mix(in srgb, var(--mg-accent) 14%, var(--mg-raised));
+  background: transparent;
+}
+.mg-config[data-app-host=true][data-theme=dark] {
+  --mg-fallback: #162233; --mg-fallback-text: #edf5f1;
+  --mg-fallback-muted: #aec2b9; --mg-fallback-accent: #85dfbc;
+}
+.mg-actions { padding-bottom: var(--mp-safe-bottom, env(safe-area-inset-bottom, 0px)); }
+.mg-config .mg-close { float: right; min-height: 44px; }
+@media (max-width: 760px) {
+  .mg-config { padding: 12px; }
+  .mg-config h2 { font-size: 18px; line-height: 44px; }
+  .mg-config-grid input { min-width: 0; max-width: 55%; min-height: 40px; }
+}
+@media (pointer: coarse) {
+  .mg-config input { font-size: 16px; }
+  .mg-config-checks label { min-height: 36px; }
+}
 </style>

@@ -134,6 +134,27 @@ def runtime_contract_check():
     except Exception as exc:
         fail('notify', f'消息通知类型不可用（{type(exc).__name__}）')
 
+    # Storage verification capability (TransferHistory + StorageChain)
+    try:
+        from app.sdk import queries as _q
+        from app.chain.storage import StorageChain
+        if callable(getattr(_q, 'list_transfer_history', None)) and callable(getattr(StorageChain, 'list_files', None)):
+            ok('storage_verify', 'TransferHistory 与 StorageChain 存储核验接口可用')
+        else:
+            fail('storage_verify', 'TransferHistory 或 StorageChain 接口缺失')
+    except Exception as exc:
+        fail('storage_verify', f'存储核验接口不可用（{type(exc).__name__}）')
+
+    # Emby targeted refresh capability
+    try:
+        from app.sdk.services import MediaServerHelper
+        if callable(getattr(MediaServerHelper, 'get_services', None)):
+            ok('emby_refresh', 'Emby 媒体库局部刷新接口可用')
+        else:
+            fail('emby_refresh', 'MediaServerHelper.get_services 不可用')
+    except Exception as exc:
+        fail('emby_refresh', f'Emby 刷新接口不可用（{type(exc).__name__}）')
+
     caps['selected_only'] = {'status': 'unavailable', 'reason': '当前未发现范围与进度语义均正确的宿主选集合同'}
     caps['frozen_current'] = {'status': 'unavailable', 'reason': '冻结当前已播范围尚未实现'}
     return caps
@@ -657,3 +678,308 @@ class SubscriptionCreateAdapter:
         from app.schemas.types import MediaType
         return SubscribeChain().add(**options, username=username, exist_ok=True,
             mtype=MediaType.MOVIE if media_type == 'movie' else MediaType.TV)
+
+
+def _normalize_storage_item(item, default_storage=''):
+    """Convert a MoviePilot FileItem or dict into a plain dict with safe primitive fields."""
+    if item is None:
+        return None
+    if isinstance(item, dict):
+        get = item.get
+    else:
+        get = lambda k, d=None: getattr(item, k, d)
+    path_val = str(get('path') or '').replace('\\', '/')
+    name_val = str(get('name') or '')
+    if not name_val and path_val:
+        name_val = path_val.rstrip('/').rsplit('/', 1)[-1]
+    ext_val = get('extension')
+    if ext_val is None and '.' in name_val and get('type') != 'dir':
+        ext_val = name_val.rsplit('.', 1)[-1]
+    return {
+        'storage': str(get('storage') or default_storage or ''),
+        'fileid': str(get('fileid') or '') or None,
+        'parent_fileid': str(get('parent_fileid') or '') or None,
+        'name': name_val,
+        'path': path_val,
+        'type': str(get('type') or ('dir' if path_val.endswith('/') else 'file')),
+        'size': get('size'),
+        'extension': str(ext_val).lstrip('.').lower() if ext_val else None,
+        'pickcode': str(get('pickcode') or '') or None,
+        'modify_time': get('modify_time'),
+    }
+
+
+def resolve_storage_aliases(storage_type):
+    """Return all MoviePilot storage identifiers matching storage_type (provider type + instance IDs)."""
+    wanted = str(storage_type or '').strip()
+    if not wanted:
+        return set()
+    aliases = {wanted}
+    try:
+        from app.application.storage import StorageHelper
+        helper = StorageHelper()
+        conf = helper.get_storage(wanted)
+        if conf is not None:
+            if getattr(conf, 'id', None):
+                aliases.add(str(conf.id))
+            if getattr(conf, 'type', None) and (wanted == conf.type or helper.is_same_storage(conf.type, conf.id)):
+                aliases.add(str(conf.type))
+        for s in (helper.get_storagies() or ()):
+            sid = getattr(s, 'id', None)
+            if sid and helper.is_same_storage(wanted, sid):
+                aliases.add(str(sid))
+    except Exception:
+        pass
+    return aliases
+
+
+class TransferHistoryReadAdapter:
+    """Read-only adapter over MoviePilot V3 TransferHistory snapshots."""
+
+    def list_for_title(self, media_source, media_id, media_type=None, dest_storage=None, max_pages=20):
+        from app.sdk import queries
+        source = 'themoviedb' if str(media_source or '').lower() in ('tmdb', 'themoviedb') else str(media_source or 'themoviedb')
+        filters = {'media_source': source, 'media_id': str(media_id), 'status': True}
+        rows, page = [], 1
+        expected_type = '电影' if media_type == 'movie' else ('电视剧' if media_type == 'tv' else None)
+        allowed_storages = resolve_storage_aliases(dest_storage) if dest_storage else set()
+        while page <= max_pages:
+            result = queries.list_transfer_history(filters=filters, page={'page': page, 'count': 200})
+            for row in result.items:
+                if expected_type and getattr(row, 'type', None) and row.type != expected_type:
+                    continue
+                row_storage = str(getattr(row, 'dest_storage', None) or '')
+                if allowed_storages and row_storage and row_storage not in allowed_storages:
+                    continue
+                dest_fi = getattr(row, 'dest_fileitem', None)
+                rows.append({
+                    'id': getattr(row, 'id', None),
+                    'dest': str(getattr(row, 'dest', None) or '').replace('\\', '/'),
+                    'dest_storage': row_storage,
+                    'dest_fileitem': _normalize_storage_item(dest_fi, row_storage) if dest_fi else None,
+                    'type': getattr(row, 'type', None),
+                    'seasons': getattr(row, 'seasons', None),
+                    'episodes': getattr(row, 'episodes', None),
+                    'files': list(getattr(row, 'files', None) or ()),
+                    'title': getattr(row, 'title', None),
+                    'year': getattr(row, 'year', None),
+                    'episode_group': getattr(row, 'episode_group', None),
+                    'date': getattr(row, 'date', None),
+                })
+            if not result.has_next:
+                break
+            page += 1
+        return rows
+
+
+class CloudStorageReadAdapter:
+    """Read-only adapter over MoviePilot StorageChain and DirectoryHelper."""
+
+    def __init__(self):
+        from app.chain.storage import StorageChain
+        self.chain = StorageChain()
+
+    def is_cooling_down(self, storage_type):
+        """Best-effort check whether the target storage (e.g. u115) is in risk-control cooldown."""
+        aliases = resolve_storage_aliases(storage_type)
+        try:
+            from app.core.module import ModuleManager
+            for mod in (ModuleManager().get_running_modules('list_files') or ()):
+                enum_fn = getattr(mod, '_existing_storage_instances', None)
+                if callable(enum_fn):
+                    for _, inst in enum_fn():
+                        inst_storage = str(getattr(inst, 'storage', None) or '')
+                        if inst_storage and aliases and inst_storage not in aliases:
+                            continue
+                        fn = getattr(inst, '_risk_cooldown_active', None)
+                        if callable(fn) and fn():
+                            return True
+                storages = getattr(mod, '_storages', None) or getattr(mod, 'storages', None) or {}
+                if isinstance(storages, dict):
+                    for alias in aliases:
+                        inst = storages.get(alias)
+                        if inst is not None:
+                            fn = getattr(inst, '_risk_cooldown_active', None)
+                            if callable(fn) and fn():
+                                return True
+        except Exception:
+            pass
+        return False
+
+    def media_extensions(self):
+        try:
+            exts = getattr(getattr(self.chain, 'runtime_config', None), 'media_extensions', None)
+            if exts:
+                return tuple(str(e).lower().lstrip('.') for e in exts if str(e).strip())
+        except Exception:
+            pass
+        return ('mkv', 'mp4', 'ts', 'm2ts', 'iso', 'avi', 'mov', 'wmv', 'flv', 'rmvb', 'webm', 'strm')
+
+    def library_roots(self, storage_type):
+        """Return configured MoviePilot library root directories on target storage."""
+        roots = []
+        allowed_storages = resolve_storage_aliases(storage_type)
+        try:
+            from app.application.directory import DirectoryHelper
+            dirs = DirectoryHelper().get_dirs() or []
+            seen = set()
+            for d in dirs:
+                lib_storage = str(getattr(d, 'library_storage', None) or '')
+                lib_path = str(getattr(d, 'library_path', None) or '').strip().replace('\\', '/')
+                if not lib_path or (allowed_storages and lib_storage not in allowed_storages):
+                    continue
+                norm = '/' + lib_path.strip('/') if not lib_path.startswith('/') else (lib_path.rstrip('/') or '/')
+                mtype = str(getattr(d, 'media_type', None) or '')
+                key = (norm, mtype)
+                if key in seen:
+                    continue
+                seen.add(key)
+                roots.append({
+                    'path': norm,
+                    'media_type': 'movie' if mtype in ('电影', 'movie') else ('tv' if mtype in ('电视剧', 'tv') else 'all'),
+                    'library_category_folder': bool(getattr(d, 'library_category_folder', True)),
+                    'library_type_folder': bool(getattr(d, 'library_type_folder', False)),
+                })
+        except Exception:
+            pass
+        return roots
+
+    def get_item_strict(self, storage_type, path):
+        if self.is_cooling_down(storage_type):
+            raise DomainError('STORAGE_RATE_LIMITED', f'存储 {storage_type} 当前处于风控冷却期')
+        from pathlib import PurePosixPath
+        clean = '/' + str(path).replace('\\', '/').strip('/') if str(path).strip() != '/' else '/'
+        try:
+            item = self.chain.get_file_item_strict(storage=storage_type, path=Path(PurePosixPath(clean).as_posix()))
+        except Exception as exc:
+            if type(exc).__name__ == 'StorageQueryError':
+                raise DomainError('STORAGE_QUERY_FAILED', str(exc)) from exc
+            raise DomainError('STORAGE_QUERY_FAILED', f'查询存储路径失败（{type(exc).__name__}）') from exc
+        return _normalize_storage_item(item, storage_type) if item is not None else None
+
+    def list_dir(self, storage_type, path, fileid=None):
+        if self.is_cooling_down(storage_type):
+            raise DomainError('STORAGE_RATE_LIMITED', f'存储 {storage_type} 当前处于风控冷却期')
+        from app.schemas.file import FileItem
+        clean = '/' + str(path).replace('\\', '/').strip('/') + '/' if str(path).strip() != '/' else '/'
+        fi = FileItem(storage=storage_type, path=clean, type='dir', fileid=str(fileid) if fileid else None)
+        try:
+            entries = self.chain.list_files(fi, recursion=False)
+        except Exception as exc:
+            raise DomainError('STORAGE_QUERY_FAILED', f'列出存储目录失败（{type(exc).__name__}）') from exc
+        if entries is None:
+            raise DomainError('STORAGE_QUERY_FAILED', f'存储目录列表返回空回执：{clean}')
+        return [_normalize_storage_item(e, storage_type) for e in entries if e is not None]
+
+    def resolve_ancestors(self, storage_type, path, stop_prefix='/'):
+        """Resolve directory chain from stop_prefix down to path with fid/pid/pickcode."""
+        clean = '/' + str(path).replace('\\', '/').strip('/') if str(path).strip() != '/' else '/'
+        stop = '/' + str(stop_prefix).replace('\\', '/').strip('/') if str(stop_prefix).strip() not in ('', '/') else '/'
+        parts = [p for p in clean.strip('/').split('/') if p]
+        stop_parts = [p for p in stop.strip('/').split('/') if p]
+        if stop != '/' and parts[:len(stop_parts)] == stop_parts:
+            start_idx = len(stop_parts)
+        else:
+            start_idx = 0
+        chain = []
+        parent_id = None
+        if start_idx > 0:
+            root_item = self.get_item_strict(storage_type, '/' + '/'.join(parts[:start_idx]))
+            if root_item:
+                parent_id = root_item.get('fileid')
+                chain.append(root_item)
+        for idx in range(start_idx, len(parts)):
+            sub_path = '/' + '/'.join(parts[:idx + 1])
+            item = self.get_item_strict(storage_type, sub_path)
+            if not item:
+                break
+            if parent_id and not item.get('parent_fileid'):
+                item['parent_fileid'] = parent_id
+            parent_id = item.get('fileid') or parent_id
+            chain.append(item)
+        return chain
+
+
+class EmbyRefreshAdapter:
+    """Explicit write-side Emby refresh adapter kept strictly separate from EmbyReadAdapter."""
+
+    def __init__(self, server_name=''):
+        from app.sdk.services import MediaServerHelper
+        services = MediaServerHelper().get_services() or {}
+        emby_services = [service for service in services.values() if getattr(service, 'type', None) == 'emby']
+        if not emby_services:
+            raise DomainError('EMBY_REQUIRED', '未在 MoviePilot 中找到已启用的 Emby 媒体服务器')
+        wanted = str(server_name or '').strip()
+        if wanted:
+            selected = next((s for s in emby_services if str(getattr(s, 'name', '')).strip() == wanted), None)
+            if selected is None:
+                raise DomainError('EMBY_SERVER_NOT_FOUND', f'未找到名为“{wanted}”的 Emby 服务器')
+        elif len(emby_services) == 1:
+            selected = emby_services[0]
+        else:
+            raise DomainError('MULTIPLE_EMBY_SERVERS', '检测到多台 Emby 服务器，请在设置中选择目标 Emby')
+        self.client = selected.instance
+        self.name = selected.name
+
+    def _post(self, endpoint, params=None, payload=None):
+        import json
+        url = '[HOST]emby/' + endpoint + '?api_key=[APIKEY]'
+        if params:
+            url += '&' + urlencode(params)
+        data = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+        headers = {'Content-Type': 'application/json'} if payload is not None else None
+        response = self.client.post_data(url, data=data, headers=headers)
+        if response is None:
+            return False
+        try:
+            return 200 <= int(getattr(response, 'status_code', 0)) < 300
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    def notify_media_updated(self, paths):
+        updates = [{'Path': str(p), 'UpdateType': 'Created'} for p in (paths or ()) if str(p or '').strip()]
+        if not updates:
+            return False
+        return self._post('Library/Media/Updated', payload={'Updates': updates})
+
+    def refresh_item(self, item_id):
+        clean = str(item_id or '').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', clean):
+            return False
+        return self._post(f'Items/{clean}/Refresh', params={'Recursive': 'true'})
+
+    def refresh_root(self):
+        return self._post('Library/Refresh')
+
+    def virtual_folders(self):
+        url = '[HOST]emby/Library/VirtualFolders?api_key=[APIKEY]'
+        response = self.client.get_data(url)
+        if response is None:
+            return []
+        try:
+            if response.status_code != 200:
+                return []
+            data = response.json()
+            if not isinstance(data, list):
+                return []
+            out = []
+            for entry in data:
+                if not isinstance(entry, dict) or not entry.get('ItemId'):
+                    continue
+                out.append({
+                    'id': str(entry['ItemId']),
+                    'name': str(entry.get('Name') or ''),
+                    'type': entry.get('CollectionType') or 'mixed',
+                    'locations': list(entry.get('Locations') or ()),
+                })
+            return out
+        except Exception:
+            return []
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass

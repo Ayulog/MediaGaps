@@ -11,12 +11,14 @@ const props = defineProps<{
   selectedCount: number
   catalogPreview: boolean
   mutationsReady: boolean
+  mobileOpen: boolean
   activeFilterCount: number
   rangeError: string
   observedAt?: string | null
 }>()
 
 const emit = defineEmits<{
+  (e: 'update:mobileOpen', open: boolean): void
   (e: 'select-all'): void
   (e: 'invert'): void
   (e: 'clear-selection'): void
@@ -27,6 +29,10 @@ const emit = defineEmits<{
 }>()
 
 const moreFilters = ref(false)
+const mobileCount = computed(() => props.activeFilterCount + [
+  props.preferences.typeFilter !== 'all', !props.preferences.groupTvSeasons,
+  props.preferences.includeUpcoming, Boolean(props.preferences.secondarySort),
+].filter(Boolean).length)
 const visibleStatuses = computed(() =>
   props.preferences.includeUpcoming ? STATUS_ORDER : STATUS_ORDER.filter(s => s !== 'future'),
 )
@@ -66,7 +72,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
 </script>
 
 <template>
-  <div class="mg-panel mg-filter-panel">
+  <div class="mg-panel mg-filter-panel" :class="{ 'is-expanded': mobileOpen }">
     <div class="mg-search-row">
       <div class="mg-search">
         <span class="mg-search-icon">⌕</span>
@@ -80,6 +86,9 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
         >
         <button v-if="localSearch" type="button" class="mg-clear" aria-label="清空搜索" @click="clearSearch">×</button>
       </div>
+      <button type="button" class="mg-mobile-filter" :aria-expanded="mobileOpen" @click="emit('update:mobileOpen', !mobileOpen)">
+        {{ mobileOpen ? '收起' : '筛选' }}<b v-if="mobileCount">{{ mobileCount }}</b>
+      </button>
       <select v-model="preferences.typeFilter" aria-label="媒体类型">
         <option value="all">全部（合集 + 剧集）</option>
         <option value="movie">电影（按单片）</option>
@@ -129,8 +138,8 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
           <option value="desc">降序</option>
         </select>
       </label>
-      <label>最低 TMDB 评分<input v-model.number="preferences.ratingMin" :disabled="preferences.unratedOnly" type="number" min="0" max="10" step="0.1" placeholder="不限"></label>
-      <label>最少评分人数<input v-model.number="preferences.votesMin" type="number" min="0" step="1" placeholder="不限"></label>
+      <label>最低 TMDB 评分<input v-model.number="preferences.ratingMin" :disabled="preferences.unratedOnly" type="number" inputmode="decimal" min="0" max="10" step="0.1" placeholder="不限"></label>
+      <label>最少评分人数<input v-model.number="preferences.votesMin" type="number" inputmode="numeric" min="0" step="1" placeholder="不限"></label>
       <label class="mg-inline-check"><input v-model="preferences.unratedOnly" type="checkbox"> 仅未评分或无评分数据</label>
       <div class="mg-year-presets">
         <button type="button" @click="emit('recent-years', 5)">近 5 年</button>
@@ -141,6 +150,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
         <select v-model="preferences.gapFilter">
           <option value="all">不限</option>
           <option value="confirmed">有确定缺失</option>
+          <option value="storage_pending">含存储已有待入库</option>
           <option value="unverified">含待核实</option>
           <option value="verified">无待核实</option>
         </select>
@@ -160,11 +170,11 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
           <option value="partial">含部分缺集的季</option>
         </select>
       </label>
-      <label>年份从<input v-model.number="preferences.yearMin" type="number" min="1800" max="2200" placeholder="不限"></label>
-      <label>年份至<input v-model.number="preferences.yearMax" type="number" min="1800" max="2200" placeholder="不限"></label>
-      <label>完整率 ≥ %<input v-model.number="preferences.completionMin" type="number" min="0" max="100" placeholder="不限"></label>
-      <label>完整率 ≤ %<input v-model.number="preferences.completionMax" type="number" min="0" max="100" placeholder="不限"></label>
-      <label>确定缺失 ≥<input v-model.number="preferences.missingMin" type="number" min="0" placeholder="不限"></label>
+      <label>年份从<input v-model.number="preferences.yearMin" type="number" inputmode="numeric" min="1800" max="2200" placeholder="不限"></label>
+      <label>年份至<input v-model.number="preferences.yearMax" type="number" inputmode="numeric" min="1800" max="2200" placeholder="不限"></label>
+      <label>完整率 ≥ %<input v-model.number="preferences.completionMin" type="number" inputmode="numeric" min="0" max="100" placeholder="不限"></label>
+      <label>完整率 ≤ %<input v-model.number="preferences.completionMax" type="number" inputmode="numeric" min="0" max="100" placeholder="不限"></label>
+      <label>确定缺失 ≥<input v-model.number="preferences.missingMin" type="number" inputmode="numeric" min="0" placeholder="不限"></label>
       <p class="mg-filter-note">搜索支持中文拼音/首字母、外文原名、多词空格（AND）及 -词排除；电视剧使用整剧评分及首播年份，合集按匹配成员筛选。</p>
     </div>
     <p v-if="rangeError" class="mg-read-error">{{ rangeError }}</p>
@@ -239,10 +249,38 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
 .mg-read-error { color: var(--mg-error); margin: 8px 0 0; font-size: 13px; }
 .mg-pills { display: flex; gap: 7px; flex-wrap: wrap; margin: 12px 0 10px; }
 .mg-pills button { border: 1px solid var(--mg-border); background: var(--mg-raised); border-radius: 999px; padding: 7px 12px; font-size: 13px; }
-.mg-pills button.is-active { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; }
-.mg-pills button.is-active b { color: #fff; }
+.mg-pills button.is-active { border-color: var(--mg-accent); background: var(--mg-primary); color: var(--mg-on-primary, #fff); }
+.mg-pills button.is-active b { color: var(--mg-on-primary, #fff); }
 .mg-pills b { font-size: 11px; opacity: .85; margin-left: 3px; }
 .mg-select-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--mg-muted); font-size: 12px; }
 .mg-select-tools button { padding: 5px 8px; font-size: 12px; }
 .mg-spacer { flex: 1; }
+.mg-mobile-filter { display: none; }
+@media (max-width: 760px) {
+  .mg-filter-panel { padding: 0; margin-bottom: 6px; border: 0; box-shadow: none; background: transparent; }
+  .mg-filter-panel.is-expanded { padding: 6px; background: var(--mg-surface); }
+  .mg-search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; }
+  .mg-search { min-width: 0; }
+  .mg-search input { padding: 7px 25px; min-height: 38px; }
+  .mg-search-icon { left: 7px; top: 5px; }
+  .mg-view-toggle { grid-column: 2; grid-row: 1; }
+  .mg-view-toggle button, .mg-filter-panel .mg-mobile-filter { padding: 6px; min-height: 36px; font-size: 12px; }
+  .mg-mobile-filter { display: inline-flex; align-items: center; gap: 3px; grid-column: 3; grid-row: 1; }
+  .mg-mobile-filter b { border-radius: 12px; padding: 1px 4px; color: var(--mg-on-primary, #fff); background: var(--mg-primary); }
+  .mg-search-row > select, .mg-search-row > label, .mg-search-row > button:not(.mg-mobile-filter) {
+    grid-column: 1 / -1; min-width: 0; min-height: 36px;
+  }
+  .mg-filter-panel:not(.is-expanded) .mg-search-row > select,
+  .mg-filter-panel:not(.is-expanded) .mg-search-row > label,
+  .mg-filter-panel:not(.is-expanded) .mg-search-row > button:not(.mg-mobile-filter),
+  .mg-filter-panel:not(.is-expanded) .mg-more-filters,
+  .mg-filter-panel:not(.is-expanded) .mg-select-tools { display: none; }
+  .mg-pills { margin: 5px 0 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 5px; }
+  .mg-pills button { flex: none; padding: 6px 10px; min-height: 33px; font-size: 12px; }
+  .mg-select-tools { margin-top: 8px; }
+  .mg-select-tools button { min-height: 36px; }
+}
+@media (pointer: coarse) {
+  .mg-filter-panel select, .mg-filter-panel input { font-size: 16px; }
+}
 </style>

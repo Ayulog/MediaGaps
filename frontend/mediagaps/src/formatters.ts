@@ -74,8 +74,11 @@ export function missingText(item: CatalogItem): string {
   if (item.isTvGroup) {
     const parts = (item.seasons || []).filter((season: CatalogItem) => (season.summary?.missing || 0) + (season.summary?.unverified || 0) > 0).slice(0, 4).map((season: CatalogItem) => {
       const bits = []
+      const sp = Number(season.storage_pending_count || 0)
+      const otherUnv = Math.max(0, (season.summary?.unverified || 0) - sp)
       if (season.summary?.missing) bits.push(`缺${season.summary.missing}`)
-      if (season.summary?.unverified) bits.push(`待核实${season.summary.unverified}`)
+      if (sp) bits.push(`待入库${sp}`)
+      if (otherUnv) bits.push(`待核实${otherUnv}`)
       return `S${String(season.season ?? 0).padStart(2, '0')} ${bits.join('/')}`
     })
     if (parts.length) return `${parts.join(' · ')}${item.seasons?.length > 4 ? ' · 更多见详情' : ''}`
@@ -84,14 +87,16 @@ export function missingText(item: CatalogItem): string {
   }
   if (item.media_type === 'tv') {
     const missing = item.missing_episodes || []
+    const storagePending = item.storage_pending_episodes || []
     const unverified = item.unverified_episodes || []
     const future = item.future_episodes || []
-    if (!missing.length && !unverified.length) {
+    if (!missing.length && !storagePending.length && !unverified.length) {
       if (future.length) return `未播 ${future.length} 集：${episodeRanges(future)}`
       return item.summary?.unverified ? '含未确认条目' : '本季已完整'
     }
     const parts: string[] = []
     if (missing.length) parts.push(`缺 ${missing.length} 集：${episodeRanges(missing)}`)
+    if (storagePending.length) parts.push(`存储已有待入库 ${storagePending.length} 集：${episodeRanges(storagePending)}`)
     if (unverified.length) parts.push(`待核实 ${unverified.length} 集：${episodeRanges(unverified)}`)
     if (future.length) parts.push(`未播 ${future.length} 集`)
     return parts.join(' · ')
@@ -99,11 +104,14 @@ export function missingText(item: CatalogItem): string {
   if (item.isMovieUnit) {
     const stateText = item.eligibility === 'future'
       ? `即将上映${item.date ? ' · ' + item.date : ''}`
-      : (LABELS[item.inventory_state] || item.inventory_state)
+      : item.storage_state === 'present'
+        ? (item.storage_sync_state === 'timeout' ? '存储已有·同步入库超时' : '存储已有·待同步入库')
+        : (LABELS[item.inventory_state] || item.inventory_state)
     return `${stateText}${item.collection_title ? ' · ' + item.collection_title : ''}`
   }
-  const missing = (item.movies || []).filter((movie: any) => movie.inventory_state !== 'owned' && !movie.ignored && movie.eligibility === 'eligible')
-  if (!missing.length) {
+  const missing = (item.movies || []).filter((movie: any) => movie.inventory_state !== 'owned' && movie.storage_state !== 'present' && !movie.ignored && movie.eligibility === 'eligible')
+  const pendingMovies = (item.movies || []).filter((movie: any) => movie.storage_state === 'present' && !movie.ignored && movie.eligibility === 'eligible')
+  if (!missing.length && !pendingMovies.length) {
     const future = (item.movies || []).filter((movie: any) => !movie.ignored && movie.eligibility === 'future')
     if (future.length) {
       const names = future.slice(0, 2).map((movie: any) => `《${movie.title}》${movie.date ? `(${movie.date})` : movie.year ? `(${movie.year})` : ''}`)
@@ -111,8 +119,16 @@ export function missingText(item: CatalogItem): string {
     }
     return `已拥有 ${item.summary?.owned || 0} / 应有 ${item.summary?.expected || 0}`
   }
-  const names = missing.slice(0, 3).map((movie: any) => `《${movie.title}》${movie.year ? `(${movie.year})` : ''}`)
-  return `缺：${names.join('、')}${missing.length > 3 ? ` 等 ${missing.length} 部` : ''}`
+  const segs: string[] = []
+  if (missing.length) {
+    const names = missing.slice(0, 3).map((movie: any) => `《${movie.title}》${movie.year ? `(${movie.year})` : ''}`)
+    segs.push(`缺：${names.join('、')}${missing.length > 3 ? ` 等 ${missing.length} 部` : ''}`)
+  }
+  if (pendingMovies.length) {
+    const names = pendingMovies.slice(0, 2).map((movie: any) => `《${movie.title}》`)
+    segs.push(`存储已有待入库：${names.join('、')}${pendingMovies.length > 2 ? ` 等 ${pendingMovies.length} 部` : ''}`)
+  }
+  return segs.join(' · ')
 }
 
 export function seasonTags(item: CatalogItem) {
@@ -156,7 +172,7 @@ export function taskPhase(task: any): string {
   const phases: Record<string, string> = {
     discover: '准备读取', libraries: '读取媒体库', inventory: '读取库存',
     identity_queue: '准备身份核对', identity: '核对作品身份', index: '整理作品索引', metadata: '补全媒体信息',
-    rebuild_index: '更新库存索引', rebuild_groups: '重算缺口', publish: '生成报告', changed: '读取变更',
+    rebuild_index: '更新库存索引', rebuild_groups: '重算缺口', storage_verify: '核验网盘存储', publish: '生成报告', changed: '读取变更',
     poll_done: '完成变更轮询', dirty_step: '更新变更目标', dirty_apply: '更新变更目标', dirty_finish: '汇总增量报告',
     recheck_server: '核对服务器', recheck_access: '核对读取范围', recheck_libraries: '核对媒体库',
     recheck_inventory: '复查库存', recheck_between: '准备第二遍复查', recheck_final_server: '核验服务器',
@@ -168,6 +184,7 @@ export function taskPhase(task: any): string {
 export function taskProgress(task: any): string {
   if (task.phase === 'metadata') return `已完成 ${task.metadata_done || 0}，待处理 ${task.metadata_pending ?? (task.metadata_queue || []).length}`
   if (task.phase === 'dirty_step' || task.phase === 'dirty_apply') return `已处理 ${task.dirty_done || 0} / ${task.dirty_count || 0} 个变更`
+  if (task.phase === 'storage_verify') return `已核对 ${task.storage_done || 0} / ${task.storage_total || 0} 个目标`
   if (task.total != null) {
     let retryCount = 0
     if (typeof task.library_retries === 'number') {
@@ -209,6 +226,9 @@ export const DIAGNOSTIC_LABELS: Record<string, string> = {
   METADATA_INCOMPLETE: '元数据待补全',
   COVERAGE_INCOMPLETE: '尚未全库复查',
   TARGET_RECHECK_REQUIRED: '待复查确认',
+  STORAGE_PRESENT_PENDING_SYNC: '网盘已有，待同步入库',
+  STORAGE_SYNC_TIMEOUT: '网盘已有，同步入库超时',
+  STORAGE_VERIFY_PENDING: '网盘核验待重试',
 }
 
 export function diagnosticSummary(codes?: string[]): string {

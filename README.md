@@ -2,7 +2,7 @@
 
 MoviePilot V3 的 Emby 库存与媒体缺口工作台插件。面向 MoviePilot 超级用户与 Emby 管理员，跨库合并 STRM 与本地视频；任一有效版本即视为拥有，无需 Premiere 或 Webhook。
 
-**当前版本 0.5.3，支持 MoviePilot V3（`>=3.2.5`）与 Emby 4.8+ / 4.9+ / 4.10+。** 支持多 Emby 服务器选择与排除媒体库，支持中文拼音/多音字交叉组合/首字母、外文原名与 `-词` 排除搜索、Emby 媒体库筛选、TMDB 剧集组（Episode Groups）番剧自动对齐、即将上映与“差一步凑齐”视图、CSV 缺口清单导出、单卡“复核入库”、详情订阅明细、分集筛选/忽略、可读已忽略管理以及新增确定缺口 MoviePilot 通知推送。
+**当前版本 0.5.6，支持 MoviePilot V3（`>=3.2.5`）与 Emby 4.8+ / 4.9+ / 4.10+。** 支持多 Emby 服务器选择与排除媒体库，支持中文拼音/多音字交叉组合/首字母、外文原名与 `-词` 排除搜索、Emby 媒体库筛选、TMDB 剧集组（Episode Groups）番剧自动对齐、即将上映与“差一步凑齐”视图、CSV 缺口清单导出、单卡“复核入库”、详情订阅明细、分集筛选/忽略、可读已忽略管理以及新增确定缺口 MoviePilot 通知推送。
 
 ## 从 MoviePilot 插件市场安装
 
@@ -16,6 +16,15 @@ MoviePilot V3 的 Emby 库存与媒体缺口工作台插件。面向 MoviePilot 
 3. 在 MoviePilot 中配置 Emby（若配置了多台 Emby，可在插件页面“扫描与设置”中指定目标服务器与排除库），并确认 MoviePilot 可以读取 TMDB 元数据。进入 **媒体缺口** 页面，点击 **首次扫描**。只想查看缺口时，在插件设置中关闭“允许点击补缺 / 洗版后创建订阅”。
 
 仓库提供预构建前端，安装与更新均无需 Node 或 pnpm。
+
+## MoviePilot-App 移动端（0.5.6）
+
+在「更多 → 插件中心 → 已安装」中打开 MediaGaps。页面跟随宿主主题，左上角可返回。手机上默认双列海报，可切换横排列表。左右滑动统计条与状态栏，点「筛选」展开媒体库、排序、批量操作和导出。点卡片打开详情，从单季点「← 全部季」返回多季总览。
+
+- Android 系统返回依次处理单季详情、多季总览或其他详情、展开的筛选、批量选择和次级标签页，最后退出插件。
+- 「立即搜索」向 MoviePilot 提交订阅搜索。打开原生订阅管理或媒体详情后，页面重新可见或获得焦点时刷新报告，订阅状态更新受宿主缓存周期影响。
+- CSV 与诊断 JSON 在 App 内调用系统分享（文件须小于 15 MiB）。Android 需在分享面板中选择保存位置或接收应用。设备不支持文件分享时尝试复制文本，并提示复制结果。网页版仍直接下载。
+- 适配以 Android 为主，iOS 与 HarmonyOS NEXT 按宿主提供的能力启用分享、确认框和触感反馈。无法识别服务器和用户时，虚拟源不展示本地目录预览。
 
 ## 使用方式
 
@@ -56,14 +65,14 @@ MoviePilot V3 的 Emby 库存与媒体缺口工作台插件。面向 MoviePilot 
 
 ## 安装 / 升级
 
-交付物中的 `MediaGaps-0.5.3-plugin.zip` 包含 `mediagaps/` 和插件索引；`MediaGaps-0.5.3-repository.zip` 包含源码、测试、文档和预构建前端。
+交付物中的 `MediaGaps-0.5.6-plugin.zip` 包含 `mediagaps/` 和插件索引；`MediaGaps-0.5.6-repository.zip` 包含源码、测试、文档和预构建前端。
 
 1. 重载前停止插件，保留插件专有数据库与配置备份。
 2. 解压插件包，将 `mediagaps/` 覆盖到 MoviePilot 的 `app/plugins/mediagaps`（或通过插件市场直接更新）。
 3. 重载插件并强制刷新 MediaGaps 页面（`Ctrl+Shift+R`）。
 4. 已有旧报告可直接浏览，无需重新基线扫描；仅在更改目标 Emby 服务器或排除媒体库后建议重新扫描。
 
-> **验证说明**：0.5.3 已完成全套离线后端单元测试、前端类型检查、前端逻辑与模拟 DOM 回归测试、Vite 生产构建、CSS 作用域校验与离线打包校验，并已校核本机 MoviePilot V3 `TmdbChain` 剧集组接口契约与存储事务一致性。
+0.5.6 的离线测试覆盖后端、Vue 组件及模拟 App 宿主。真机验收时请检查系统返回、分享文件保存、切换深浅主题和从原生订阅页返回后的状态刷新。
 
 ## 仓库结构
 
@@ -82,6 +91,7 @@ MoviePilot V3 的 Emby 库存与媒体缺口工作台插件。面向 MoviePilot 
 python -m unittest discover -s tests/v3/mediagaps -p 'test_*.py'
 cd frontend/mediagaps
 pnpm install --frozen-lockfile --ignore-scripts
+pnpm check:types
 pnpm test
 pnpm build
 pnpm check:css

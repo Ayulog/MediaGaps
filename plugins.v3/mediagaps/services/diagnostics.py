@@ -6,7 +6,8 @@ from pathlib import Path
 from .ledger import utcnow
 from .quick_actions import QuickActionLog
 
-SENSITIVE = re.compile(r'(password|passwd|token|secret|cookie|authorization|api[_-]?key)', re.I)
+SENSITIVE = re.compile(r'(password|passwd|token|secret|cookie|authorization|api[_-]?key|webhook|pick[_-]?code)', re.I)
+QUERY_SECRET_RE = re.compile(r'([?&](?:token|api[_-]?key|password|secret|access_token)=)[^&\s]+', re.I)
 
 
 def _sanitize(value):
@@ -20,8 +21,11 @@ def _sanitize(value):
         return out
     if isinstance(value, list):
         return [_sanitize(v) for v in value]
-    if isinstance(value, str) and SENSITIVE.search(value):
-        return '<redacted-sensitive>'
+    if isinstance(value, str):
+        if QUERY_SECRET_RE.search(value):
+            return QUERY_SECRET_RE.sub(r'\1<redacted>', value)
+        if SENSITIVE.search(value):
+            return '<redacted-sensitive>'
     return value
 
 
@@ -43,12 +47,30 @@ def _log_tail():
 def _brief_task(task):
     return {k: task.get(k) for k in ('id', 'kind', 'state', 'phase', 'generation', 'source_generation',
         'created_at', 'updated_at', 'requests', 'metadata_done', 'dirty_count', 'dirty_done', 'code',
-        'target_key', 'library_retries')} | {
+        'target_key', 'library_retries', 'storage_done', 'storage_total')} | {
         'error_count': len(task.get('errors') or []),
         'metadata_pending': len(task.get('metadata_queue') or []),
         'errors': (task.get('errors') or [])[:10],
         'libraries': task.get('libraries') or [],
         'library_index': task.get('library_index'), 'offset': task.get('offset'), 'total': task.get('total')}
+
+
+def _storage_sync_summary(store):
+    if not store:
+        return None
+    rows = store.list_all('storage_sync')
+    pending = sum(1 for r in rows if r.get('state') in ('pending', 'synced_waiting_emby'))
+    timeout = sum(1 for r in rows if r.get('state') == 'timeout')
+    return {
+        'total': len(rows),
+        'pending': pending,
+        'timeout': timeout,
+        'recent': [
+            {k: r.get(k) for k in ('group_key', 'state', 'mode', 'attempts', 'last_triggered_at',
+                                   'next_recheck_at', 'last_error', 'unit_count')}
+            for r in sorted(rows, key=lambda x: x.get('last_triggered_at') or '', reverse=True)[:20]
+        ],
+    }
 
 
 def build_bundle(plugin):
@@ -69,6 +91,7 @@ def build_bundle(plugin):
         'active': active,
         'poll_state': store.get('state', 'poll_state', {}) if store else {},
         'scan_retry': store.get('state', 'scan_retry', {}) if store else {},
+        'storage_sync': _storage_sync_summary(store),
         'notify': {
             'last_sent_at': (notify_state or {}).get('last_sent_at'),
             'last_title': (notify_state or {}).get('last_title'),

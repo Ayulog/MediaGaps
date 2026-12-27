@@ -18,12 +18,13 @@ defineProps<{
 const emit = defineEmits<{
   (e: 'toggle-select', card: CatalogItem, index: number, event: MouseEvent): void
   (e: 'open-detail', card: CatalogItem): void
-  (e: 'open-season', season: CatalogItem): void
+  (e: 'open-season', season: CatalogItem, parent: CatalogItem): void
   (e: 'quick-fill', card: CatalogItem): void
   (e: 'native-subscribe', card: CatalogItem): void
   (e: 'mp-search', card: CatalogItem): void
   (e: 'manage-sub', card: CatalogItem, action: 'edit' | 'search'): void
   (e: 'refresh-group', card: CatalogItem): void
+  (e: 'storage-sync', card: CatalogItem): void
   (e: 'ignore', card: CatalogItem): void
 }>()
 </script>
@@ -39,7 +40,7 @@ const emit = defineEmits<{
         @click.stop="emit('toggle-select', card, index, $event)"
       >
     </label>
-    <div class="mg-card-body" role="button" tabindex="0" @click="emit('open-detail', card)" @keydown.enter="emit('open-detail', card)">
+    <div class="mg-card-body" role="button" tabindex="0" @click="emit('open-detail', card)" @keydown.enter.self="emit('open-detail', card)">
       <div class="mg-poster">
         <span>{{ card.isMovieUnit ? '电影' : card.media_type === 'movie' ? '合集' : '剧集' }}</span>
         <PosterImage :value="card.poster" :settings="posterConfig" />
@@ -55,7 +56,10 @@ const emit = defineEmits<{
           <span v-if="subscriptionState(card) !== 'none'" class="mg-badge mg-badge-green">
             {{ subscriptionState(card) === 'partial' ? '部分已订阅' : '已订阅' }}
           </span>
-          <span v-if="card.summary?.unverified" class="mg-badge mg-badge-amber">含待核实</span>
+          <span v-if="card.storage_pending_count > 0" class="mg-badge" :class="card.storage_sync_state === 'timeout' ? 'mg-badge-amber' : 'mg-badge-blue'" :title="card.storage_sync_state === 'timeout' ? '网盘已有文件但同步入库超时，请排查或手动重试' : '网盘已核实存在，正在等待同步入库 Emby'">
+            {{ card.storage_sync_state === 'timeout' ? `同步超时 ${card.storage_pending_count}` : `存储待入库 ${card.storage_pending_count}` }}
+          </span>
+          <span v-if="(card.summary?.unverified || 0) > (card.storage_pending_count || 0)" class="mg-badge mg-badge-amber">含待核实</span>
           <span v-if="card.summary?.future" class="mg-badge mg-badge-blue">即将上映 {{ card.summary.future }}</span>
         </div>
         <p class="mg-meta">
@@ -73,7 +77,7 @@ const emit = defineEmits<{
             :key="season.key"
             type="button"
             class="mg-season-tag"
-            @click.stop="emit('open-season', card.seasons.find((item: any) => item.key === season.key) || card)"
+            @click.stop="emit('open-season', card.seasons.find((item: any) => item.key === season.key) || card, card)"
           >
             {{ season.label }}
             <span v-if="season.missing">缺{{ season.missing }}</span>
@@ -106,8 +110,15 @@ const emit = defineEmits<{
           >{{ card.media_type === 'movie' && !card.isMovieUnit && !singleTargetMovie(card) ? '选片搜索' : 'MP 搜索' }}</button>
           <button v-if="(card.subscription_ids || []).length" type="button" :disabled="!mutationsReady" class="mg-small" @click.stop="emit('manage-sub', card, 'edit')">管理订阅</button>
           <button v-if="(card.subscription_ids || []).length" type="button" :disabled="!mutationsReady" class="mg-small" @click.stop="emit('manage-sub', card, 'search')">立即搜索</button>
+          <button
+            v-if="card.storage_pending_count > 0"
+            type="button"
+            :disabled="!mutationsReady || busy || batchBusy"
+            class="mg-small mg-sync-btn"
+            @click.stop="emit('storage-sync', card)"
+          >{{ busy ? '同步中…' : '同步入库' }}</button>
           <button type="button" :disabled="!mutationsReady || busy || batchBusy" class="mg-small" @click.stop="emit('refresh-group', card)">{{ busy ? '复核中…' : '复核入库' }}</button>
-          <button type="button" class="mg-small" @click.stop="emit('open-detail', card)">详情</button>
+          <button type="button" class="mg-small mg-card-detail" @click.stop="emit('open-detail', card)">详情</button>
           <button type="button" :disabled="!mutationsReady || busy" class="mg-small mg-muted" @click.stop="emit('ignore', card)">忽略</button>
         </div>
       </div>
@@ -129,7 +140,8 @@ const emit = defineEmits<{
 .mg-card button:hover { border-color: var(--mg-accent); }
 .mg-card button:disabled { opacity: .45; cursor: default; }
 .mg-card button:focus-visible, .mg-card [role=button]:focus-visible { outline: 2px solid var(--mg-accent); outline-offset: 2px; }
-.mg-card .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; font-weight: 700; }
+.mg-card .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: var(--mg-on-primary, #fff); font-weight: 700; }
+.mg-card .mg-sync-btn { border-color: var(--mg-info); color: var(--mg-info); background: var(--mg-info-bg); font-weight: 700; }
 .mg-card .mg-muted { color: var(--mg-muted); }
 .mg-check {
   position: absolute; z-index: 3; top: 9px; left: 9px; display: grid; place-items: center;
@@ -176,13 +188,21 @@ const emit = defineEmits<{
 .mg-card.is-list .mg-card-actions { margin-top: 3px; }
 
 @media (max-width: 760px) {
-  .mg-card-content { padding: 9px; }
+  .mg-card-content, .mg-card.is-list .mg-card-content { min-width: 0; padding: 8px; gap: 4px; overflow-wrap: anywhere; }
+  .mg-card-heading, .mg-meta { gap: 3px 6px; }
+  .mg-card-heading h3, .mg-missing { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .mg-card-heading h3 { font-size: 14px; }
-  .mg-card-actions button { padding: 5px 6px; font-size: 11px; }
-  .mg-card.is-list .mg-poster { margin-left: 42px; }
+  .mg-missing, .mg-meta { font-size: 12px; line-height: 1.4; }
+  .mg-card:not(.is-list) .mg-meta span:last-child, .mg-season-tags { display: none; }
+  .mg-card-actions { gap: 4px; }
+  .mg-card-actions button { flex: auto; min-height: 36px; padding: 5px; font-size: 12px; }
+  .mg-card-actions button:not(.mg-primary, .mg-sync-btn, .mg-card-detail) { display: none; }
+  .mg-card.is-list .mg-poster { flex: none; width: 64px; min-width: 64px; height: 96px; margin: 8px 0 8px 8px; }
+  .mg-card.is-list .mg-poster-rating { right: 2px; bottom: 2px; padding: 2px; font-size: 10px; }
+  .mg-check, .mg-card.is-list .mg-check { top: 5px; left: 5px; }
 }
-@media (max-width: 430px) {
-  .mg-card.is-list .mg-card-body { flex-direction: column; }
-  .mg-card.is-list .mg-poster { width: auto; margin: 12px 12px 0 44px; aspect-ratio: 2/3; }
+@media (pointer: coarse), (max-width: 760px) {
+  .mg-check { width: 34px; height: 34px; box-sizing: border-box; }
+  .mg-card { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 }
 </style>

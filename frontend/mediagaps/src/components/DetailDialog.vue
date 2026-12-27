@@ -10,6 +10,7 @@ import {
 
 const props = defineProps<{
   detail: { kind: 'movie' | 'tvgroup' | 'tv'; card: CatalogItem; group?: any } | null
+  canReturnToGroup: boolean
   detailMovies: CatalogItem[]
   detailRows: CatalogItem[]
   includeUpcoming?: boolean
@@ -24,6 +25,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  (e: 'back'): void
   (e: 'close'): void
   (e: 'quick-card', card: CatalogItem, intent?: 'fill_gap' | 'upgrade'): void
   (e: 'quick-movie', target: CatalogItem): void
@@ -33,6 +35,8 @@ const emit = defineEmits<{
   (e: 'mp-detail', card: CatalogItem): void
   (e: 'manage-sub', card: CatalogItem, action: 'edit' | 'search'): void
   (e: 'refresh-group', card: CatalogItem): void
+  (e: 'storage-sync', card: CatalogItem): void
+  (e: 'storage-sync-unit', row: CatalogItem): void
   (e: 'ignore-card', card: CatalogItem): void
   (e: 'ignore-episode', row: CatalogItem): void
   (e: 'open-season', season: CatalogItem): void
@@ -43,13 +47,14 @@ const emit = defineEmits<{
 
 const dialogEl = ref<HTMLDialogElement | null>(null)
 const detailMovieSelection = ref<string[]>([])
-const episodeFilter = ref<'all' | 'missing' | 'unverified' | 'future' | 'owned'>('all')
+const episodeFilter = ref<'all' | 'missing' | 'storage_pending' | 'unverified' | 'future' | 'owned'>('all')
 const versionPanelOpen = ref(false)
 
 const isBusy = (key: string) => props.busyKeys.has(key)
 
 watch(() => props.detail, async (value, prev) => {
   if (value?.card?.key !== prev?.card?.key || value?.kind !== prev?.kind) {
+    if (dialogEl.value) dialogEl.value.scrollTop = 0
     detailMovieSelection.value = []
     episodeFilter.value = 'all'
     if (value?.card?.media_id !== prev?.card?.media_id) {
@@ -113,11 +118,19 @@ function submitSelectedMovies(upgrade: boolean) {
   emit('batch-movies', targets, upgrade)
 }
 
+function isStoragePresentRow(row: CatalogItem): boolean {
+  if (!row) return false
+  if (row.storage_state === 'present') return true
+  const codes: string[] = Array.isArray(row.diagnostic_codes) ? row.diagnostic_codes : []
+  return codes.includes('STORAGE_PRESENT_PENDING_SYNC') || codes.includes('STORAGE_SYNC_TIMEOUT')
+}
+
 function matchesEpisodeFilter(row: CatalogItem, filter: string): boolean {
   if (filter === 'all') return true
   if (filter === 'future') return row.eligibility === 'future'
   if (filter === 'missing') return row.eligibility === 'eligible' && row.inventory_state === 'missing'
-  if (filter === 'unverified') return row.eligibility === 'eligible' && row.inventory_state === 'unverified'
+  if (filter === 'storage_pending') return row.eligibility === 'eligible' && isStoragePresentRow(row)
+  if (filter === 'unverified') return row.eligibility === 'eligible' && row.inventory_state === 'unverified' && !isStoragePresentRow(row)
   if (filter === 'owned') return row.inventory_state === 'owned'
   return true
 }
@@ -133,6 +146,7 @@ const episodeCounts = computed(() => {
   return {
     all: rows.length,
     missing: rows.filter(r => matchesEpisodeFilter(r, 'missing')).length,
+    storage_pending: rows.filter(r => matchesEpisodeFilter(r, 'storage_pending')).length,
     unverified: rows.filter(r => matchesEpisodeFilter(r, 'unverified')).length,
     future: rows.filter(r => matchesEpisodeFilter(r, 'future')).length,
     owned: rows.filter(r => matchesEpisodeFilter(r, 'owned')).length,
@@ -141,23 +155,29 @@ const episodeCounts = computed(() => {
 
 const filteredEpisodes = computed(() => visibleDetailRows.value.filter(row => matchesEpisodeFilter(row, episodeFilter.value)))
 
-const allEpisodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'unverified' | 'future' | 'owned', string]> = [
+const allEpisodeFilterLabels: ReadonlyArray<readonly ['all' | 'missing' | 'storage_pending' | 'unverified' | 'future' | 'owned', string]> = [
   ['all', '全部'],
   ['missing', '缺失'],
+  ['storage_pending', '待入库'],
   ['unverified', '待核实'],
   ['future', '未播'],
   ['owned', '已拥有'],
 ]
 
 const episodeFilterLabels = computed(() =>
-  props.includeUpcoming ? allEpisodeFilterLabels : allEpisodeFilterLabels.filter(([key]) => key !== 'future'),
+  allEpisodeFilterLabels.filter(([key]) => {
+    if (key === 'future' && !props.includeUpcoming) return false
+    if (key === 'storage_pending' && !episodeCounts.value.storage_pending) return false
+    return true
+  }),
 )
 </script>
 
 <template>
-  <dialog ref="dialogEl" class="mg-dialog" aria-label="媒体缺口详情" @click="onBackdropClick" @cancel.prevent="emit('close')">
+  <dialog ref="dialogEl" class="mg-dialog" aria-label="媒体缺口详情" @click="onBackdropClick" @cancel.prevent="emit('back')">
     <div v-if="detail" class="mg-dialog-body">
       <div class="mg-dialog-head">
+        <button v-if="canReturnToGroup" type="button" @click="emit('back')">← 全部季</button>
         <div>
           <h2>{{ detail.card.title || detail.card.key }}</h2>
           <small v-if="detail.card.original_title && detail.card.original_title !== detail.card.title" class="mg-muted">
@@ -282,6 +302,16 @@ const episodeFilterLabels = computed(() =>
         </div>
       </section>
 
+      <div class="mg-dialog-actions mg-mobile-actions">
+        <template v-if="!subscriptions.length && detail.card.subscription_ids?.length">
+          <button type="button" :disabled="!mutationsReady" @click="emit('manage-sub', detail.card, 'edit')">管理订阅</button>
+          <button type="button" :disabled="!mutationsReady" @click="emit('manage-sub', detail.card, 'search')">立即搜索</button>
+        </template>
+        <button type="button" :disabled="!mutationsReady || isBusy(detail.card.key)" @click="emit('ignore-card', detail.card)">
+          {{ detail.kind === 'tvgroup' ? '忽略全部季' : detail.kind === 'tv' ? '忽略本季' : detail.card.isMovieUnit ? '忽略电影' : '忽略合集' }}
+        </button>
+      </div>
+
       <template v-if="detail.kind === 'movie'">
         <p class="mg-muted">选择电影后可以直接订阅，或交给 MoviePilot 原生搜索/详情。</p>
         <div class="mg-detail-movies">
@@ -292,13 +322,21 @@ const episodeFilterLabels = computed(() =>
               <b>{{ movie.title }}</b>
               <span v-if="movie.year"> · {{ movie.year }}</span>
               <p>
-                {{ ratingLabel(movie) }} · {{ movie.eligibility === 'future' ? `即将上映${movie.date ? ' ' + movie.date : ''}` : (LABELS[movie.inventory_state] || movie.inventory_state) }}
+                {{ ratingLabel(movie) }} · {{ movie.eligibility === 'future' ? `即将上映${movie.date ? ' ' + movie.date : ''}` : movie.storage_state === 'present' ? (movie.storage_sync_state === 'timeout' ? '网盘已有·同步超时' : '网盘已有·待同步入库') : (LABELS[movie.inventory_state] || movie.inventory_state) }}
                 <span v-if="movie.covered || (movie.subscription_ids || []).length"> · 已订阅</span>
               </p>
+              <small v-if="movie.storage_evidence?.path" class="mg-muted">{{ movie.storage_evidence.path }}</small>
             </div>
             <div class="mg-card-actions">
               <button
-                v-if="movie.inventory_state !== 'owned' && (movie.eligibility === 'eligible' || (includeUpcoming && movie.eligibility === 'future')) && !movie.ignored"
+                v-if="movie.storage_state === 'present'"
+                type="button"
+                :disabled="!mutationsReady || isBusy(movie.key) || batchBusy"
+                class="mg-small mg-sync-btn"
+                @click.stop="emit('storage-sync-unit', movie)"
+              >{{ isBusy(movie.key) ? '同步中…' : '同步入库' }}</button>
+              <button
+                v-if="movie.inventory_state !== 'owned' && movie.storage_state !== 'present' && (movie.eligibility === 'eligible' || (includeUpcoming && movie.eligibility === 'future')) && !movie.ignored"
                 type="button"
                 :disabled="!mutationsReady || batchBusy"
                 class="mg-small mg-primary"
@@ -315,6 +353,7 @@ const episodeFilterLabels = computed(() =>
           <button type="button" @click="detailMovieSelection = visibleDetailMovies.map((movie: any) => movie.key)">全选电影</button>
           <button type="button" class="mg-primary" :disabled="loading || batchBusy || !mutationsReady || !detailMovieSelection.length" @click="submitSelectedMovies(false)">批量补缺选中项</button>
           <button type="button" :disabled="loading || batchBusy || !mutationsReady || !detailMovieSelection.length" @click="submitSelectedMovies(true)">批量洗版选中项</button>
+          <button v-if="detail.card.storage_pending_count > 0" type="button" class="mg-sync-btn" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('storage-sync', detail.card)">{{ isBusy(detail.card.key) ? '同步中…' : '同步入库' }}</button>
           <button type="button" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('refresh-group', detail.card)">{{ isBusy(detail.card.key) ? '复核中…' : '复核入库' }}</button>
         </div>
       </template>
@@ -323,6 +362,7 @@ const episodeFilterLabels = computed(() =>
         <p class="mg-muted">同一部剧的多个季，点季标签或下方按钮单独处理；一键补缺会提交所有待补季。</p>
         <div class="mg-dialog-actions">
           <button type="button" class="mg-primary" :disabled="loading || !mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('quick-card', detail.card, 'fill_gap')">一键补缺本剧所有待补季</button>
+          <button v-if="detail.card.storage_pending_count > 0" type="button" class="mg-sync-btn" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('storage-sync', detail.card)">{{ isBusy(detail.card.key) ? '同步中…' : '同步入库' }}</button>
           <button type="button" @click="emit('native-subscribe', detail.card)">MP 订阅</button>
           <button type="button" @click="emit('mp-search', detail.card)">MP 搜索</button>
           <button type="button" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('refresh-group', detail.card)">{{ isBusy(detail.card.key) ? '复核中…' : '复核入库' }}</button>
@@ -341,6 +381,7 @@ const episodeFilterLabels = computed(() =>
         <p class="mg-muted">{{ seasonLabel(detail.card) }} · 拥有 {{ detail.card.summary?.owned || 0 }} / 应有 {{ detail.card.summary?.expected || 0 }} · {{ missingText(detail.card) }}</p>
         <div class="mg-dialog-actions">
           <button type="button" class="mg-primary" :disabled="loading || !mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('quick-card', detail.card, 'fill_gap')">一键订阅本季</button>
+          <button v-if="detail.card.storage_pending_count > 0" type="button" class="mg-sync-btn" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('storage-sync', detail.card)">{{ isBusy(detail.card.key) ? '同步中…' : '同步入库' }}</button>
           <button type="button" :disabled="loading || !mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('quick-card', detail.card, 'upgrade')">本季洗版</button>
           <button type="button" @click="emit('native-subscribe', detail.card)">MP 订阅</button>
           <button type="button" @click="emit('mp-search', detail.card)">MP 搜索本季</button>
@@ -363,7 +404,9 @@ const episodeFilterLabels = computed(() =>
           <p v-if="!filteredEpisodes.length" class="mg-muted">当前筛选下暂无分集。</p>
           <article v-for="row in filteredEpisodes" :key="row.key" class="mg-episode" :class="{ 'is-ignored': row.ignored }">
             <span class="mg-episode-no">{{ row.episode != null ? `E${String(row.episode).padStart(2, '0')}` : '季' }}</span>
-            <span class="mg-episode-state">{{ LABELS[row.inventory_state] || row.inventory_state }}</span>
+            <span class="mg-episode-state">
+              {{ isStoragePresentRow(row) ? '存储待入库' : (LABELS[row.inventory_state] || row.inventory_state) }}
+            </span>
             <span v-if="row.inventory_state === 'unverified' && row.eligibility === 'eligible' && diagnosticSummary(row.diagnostic_codes)" class="mg-muted">
               ({{ diagnosticSummary(row.diagnostic_codes) }})
             </span>
@@ -371,6 +414,13 @@ const episodeFilterLabels = computed(() =>
             <span v-if="row.date" class="mg-muted">{{ row.date }}</span>
             <span v-if="row.ignored" class="mg-badge mg-badge-neutral">已忽略</span>
             <span class="mg-spacer"></span>
+            <button
+              v-if="isStoragePresentRow(row)"
+              type="button"
+              class="mg-small mg-sync-btn"
+              :disabled="!mutationsReady || isBusy(row.key) || batchBusy"
+              @click="emit('storage-sync-unit', row)"
+            >{{ isBusy(row.key) ? '同步中…' : '同步入库' }}</button>
             <button type="button" class="mg-small" @click="emit('load-versions', row)">版本</button>
             <button
               v-if="!row.ignored"
@@ -379,6 +429,7 @@ const episodeFilterLabels = computed(() =>
               class="mg-small mg-muted"
               @click="emit('ignore-episode', row)"
             >忽略本集</button>
+            <small v-if="row.storage_evidence?.path" class="mg-episode-path mg-muted">网盘路径：{{ row.storage_evidence.path }}</small>
             <details v-if="row.versions">
               <summary>Emby 版本</summary>
               <p v-for="(version, index) in row.versions.versions || []" :key="index">
@@ -405,7 +456,9 @@ const episodeFilterLabels = computed(() =>
 }
 .mg-dialog button:hover { border-color: var(--mg-accent); }
 .mg-dialog button:disabled { opacity: .45; cursor: default; }
-.mg-dialog .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: #fff; font-weight: 700; }
+.mg-dialog .mg-primary { border-color: var(--mg-accent); background: var(--mg-primary); color: var(--mg-on-primary, #fff); font-weight: 700; }
+.mg-dialog .mg-sync-btn { border-color: var(--mg-info); color: var(--mg-info); background: var(--mg-info-bg); font-weight: 700; }
+.mg-episode-path { flex-basis: 100%; font-size: 12px; word-break: break-all; }
 .mg-dialog .mg-small { padding: 5px 9px; font-size: 12px; }
 .mg-dialog .mg-muted { color: var(--mg-muted); }
 .mg-dialog .mg-spacer { flex: 1; }
@@ -471,8 +524,8 @@ const episodeFilterLabels = computed(() =>
 .mg-season-row { display: grid; grid-template-columns: 90px 1fr auto; gap: 10px; text-align: left; align-items: center; }
 .mg-episode-filters { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .mg-episode-filters button { border-radius: 999px; background: var(--mg-raised); }
-.mg-episode-filters button.is-active { background: var(--mg-primary); border-color: var(--mg-accent); color: #fff; }
-.mg-episode-filters button.is-active b { color: #fff; }
+.mg-episode-filters button.is-active { background: var(--mg-primary); border-color: var(--mg-accent); color: var(--mg-on-primary, #fff); }
+.mg-episode-filters button.is-active b { color: var(--mg-on-primary, #fff); }
 .mg-episode-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; margin-bottom: 20px; }
 .mg-episode {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -482,4 +535,29 @@ const episodeFilterLabels = computed(() =>
 .mg-episode-no { min-width: 40px; font-weight: 800; color: var(--mg-accent); }
 .mg-episode-state { min-width: 60px; }
 .mg-episode details { flex-basis: 100%; color: var(--mg-muted); }
+.mg-mobile-actions { display: none; }
+@media (max-width: 760px) {
+  .mg-dialog {
+    box-sizing: border-box; width: 100vw; max-width: 100vw; margin: auto 0 0;
+    max-height: 90vh; max-height: 90dvh; overscroll-behavior: contain;
+    border-radius: var(--mp-sheet-radius, 20px) var(--mp-sheet-radius, 20px) 0 0;
+    background: var(--mg-raised); backdrop-filter: blur(20px); overflow-wrap: anywhere;
+  }
+  .mg-dialog-body { padding-bottom: calc(12px + var(--mp-safe-bottom, env(safe-area-inset-bottom, 0px))); }
+  .mg-dialog-head { gap: 6px; padding: 19px 12px 10px; background: var(--mg-raised); backdrop-filter: blur(18px); }
+  .mg-dialog-head::before { content: ''; position: absolute; top: 7px; left: calc(50% - 18px); width: 36px; height: 4px; border-radius: 4px; background: var(--mg-muted); opacity: .55; }
+  .mg-dialog-head h2 { font-size: 17px; }
+  .mg-dialog-head button { flex: none; }
+  .mg-dialog button { font-size: 14px; min-height: 40px; }
+  .mg-dialog .mg-small { min-height: 36px; font-size: 13px; }
+  .mg-mobile-actions { display: flex; }
+  .mg-dialog-actions button, .mg-card-actions button { flex: 1 0 auto; max-width: 100%; }
+  .mg-detail-movie { flex-wrap: wrap; gap: 8px; }
+  .mg-detail-movie-main, .mg-eg-option-main { min-width: 0; }
+  .mg-eg-option-main, .mg-detail-movie .mg-card-actions { flex-basis: 100%; }
+  .mg-check { width: 34px; height: 34px; }
+  .mg-season-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }
+  .mg-episode { padding: 8px 0; gap: 6px; }
+  .mg-episode details, .mg-episode-path { min-width: 0; }
+}
 </style>

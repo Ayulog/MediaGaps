@@ -117,14 +117,84 @@ def format_notification(entries, max_lines=12):
     return title, '\n'.join(lines)
 
 
+def format_sync_timeout_notification(entries, max_lines=12):
+    """Build Chinese notification summarizing items present on cloud storage that timed out syncing to Emby."""
+    grouped = OrderedDict()
+    for item in entries:
+        if item.get('media_type') == 'tv':
+            gkey = ('tv', item.get('media_id'), item.get('season'))
+            bucket = grouped.setdefault(gkey, {
+                'media_type': 'tv',
+                'title': item.get('group_title') or item.get('title') or '',
+                'season': item.get('season'),
+                'episodes': [],
+            })
+            if item.get('episode') is not None:
+                bucket['episodes'].append(item['episode'])
+        else:
+            gkey = ('movie', item.get('group_key'), item.get('media_id'))
+            grouped.setdefault(gkey, {
+                'media_type': 'movie',
+                'title': item.get('title') or '',
+                'year': item.get('year'),
+            })
+    title = f'MediaGaps 同步入库超时提醒（共 {len(entries)} 项网盘已有但 Emby 未入库）'
+    lines = []
+    items = list(grouped.values())
+    for entry in items[:max_lines]:
+        if entry['media_type'] == 'movie':
+            yr = f' ({entry["year"]})' if entry.get('year') else ''
+            lines.append(f'• 电影《{entry["title"]}》{yr}（网盘已有，Emby 未入库）')
+        else:
+            season_no = entry.get('season')
+            season_tag = f'S{int(season_no):02d}' if season_no is not None else ''
+            ep_text = _format_episode_ranges(entry['episodes'])
+            lines.append(f'• 剧集《{entry["title"]}》 {season_tag} 共 {len(entry["episodes"])} 集超时未入库（{ep_text}）')
+    if len(items) > max_lines:
+        lines.append(f'… 其余 {len(items) - max_lines} 项请在 MediaGaps 页面查看')
+    return title, '\n'.join(lines)
+
+
 class GapNotifier:
     STATE_KEY = 'notify_state'
     PENDING_KEY = 'notify_pending'
+    TIMEOUT_STATE_KEY = 'notify_sync_timeout_state'
 
     def __init__(self, store, config, send_fn=None):
         self.store = store
         self.config = config
         self.send_fn = send_fn
+
+    def notify_sync_timeouts(self, entries):
+        """Send a deduplicated notification when cloud-present items time out syncing into Emby."""
+        if not entries or not self.config.get('notify_new_gaps') or not callable(self.send_fn):
+            return False
+        if _quiet(self.config):
+            return False
+        state = self.store.get('state', self.TIMEOUT_STATE_KEY, {}) or {}
+        notified = set(state.get('notified_keys') or ())
+        fresh = [e for e in entries if e.get('key') and e['key'] not in notified]
+        if not fresh:
+            return False
+        title, text = format_sync_timeout_notification(fresh)
+        try:
+            self.send_fn(title, text)
+        except Exception as exc:
+            logger.warning(f'[MediaGaps] sync timeout notification failed error={type(exc).__name__}')
+            return False
+        with self.store.transaction() as tx:
+            cur = tx.get('state', self.TIMEOUT_STATE_KEY, {}) or {}
+            keys = list(cur.get('notified_keys') or ())
+            seen = set(keys)
+            for item in fresh:
+                if item['key'] not in seen:
+                    keys.append(item['key'])
+                    seen.add(item['key'])
+            if len(keys) > 2000:
+                keys = keys[-2000:]
+            cur.update(notified_keys=keys, last_sent_at=utcnow(), last_count=len(fresh))
+            tx.put('state', self.TIMEOUT_STATE_KEY, cur)
+        return True
 
     def on_report_updated(self, old_groups, new_groups, kind='target_refresh', old_partial=False):
         """Compare previous and new valid reports and notify or stage newly missing gaps."""

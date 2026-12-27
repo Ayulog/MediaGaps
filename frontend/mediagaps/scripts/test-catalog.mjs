@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
   chunkTargets, singleMovieCard, subscriptionState, parseSearchQuery, formatCatalogCsv } from '../src/catalog.ts'
-import { taskKindLabel, taskPhase, taskProgress, isSubscriptionActiveState, diagnosticSummary } from '../src/formatters.ts'
+import { taskKindLabel, taskPhase, taskProgress, isSubscriptionActiveState, diagnosticSummary, missingText } from '../src/formatters.ts'
 import { pinyinTokens } from '../src/pinyin.ts'
 import { client, PluginApiError } from '../src/api.ts'
 import { createRefreshCoordinator } from '../src/refresh-coordinator.ts'
@@ -482,4 +482,46 @@ test('audit fixes: multi-polyphone cross combinations, syllable boundaries, stan
   assert.deepEqual(queryCatalog(items, prefs({ searchQuery: '2024' })).items.map(x => x.media_id), ['808'])
   // Typing '长安 - ' keeps matching 长安十二时辰 instead of wiping results
   assert.deepEqual(queryCatalog(items, prefs({ searchQuery: '长安 - ' })).items.map(x => x.media_id), ['120245'])
+})
+
+test('v0.5.5 storage_pending filter, multi-season aggregation, missingText, and storage_verify phase formatting', () => {
+  const s1 = season(31911, 1, {
+    title: '钢之炼金术师 FA',
+    summary: { expected: 3, owned: 1, missing: 1, unverified: 1, future: 0, completion: null },
+    missing_episodes: [3],
+    storage_pending_episodes: [2],
+    storage_pending_count: 1,
+    storage_sync_state: 'pending',
+  })
+  const s2 = season(31911, 2, {
+    title: '钢之炼金术师 FA',
+    summary: { expected: 2, owned: 1, missing: 0, unverified: 1, future: 0, completion: null },
+    missing_episodes: [],
+    storage_pending_episodes: [2],
+    storage_pending_count: 1,
+    storage_sync_state: 'timeout',
+    actionable_targets: [],
+  })
+  const plainMissing = season(40000, 1, {
+    title: '普通缺口剧',
+    summary: { expected: 2, owned: 1, missing: 1, unverified: 0, future: 0, completion: 0.5 },
+    missing_episodes: [2],
+    storage_pending_count: 0,
+  })
+  const prepared = prepareCatalog([s1, s2, plainMissing], 'tv', true)
+  const fma = prepared.find(x => x.media_id === '31911')
+  assert.equal(fma.storage_pending_count, 2)
+  assert.equal(fma.storage_sync_state, 'timeout')
+  assert.ok(missingText(s1).includes('存储已有待入库 1 集：E02'))
+  assert.ok(missingText(fma).includes('待入库1'))
+
+  const filtered = queryCatalog(prepared, prefs({ statusFilter: 'all', gapFilter: 'storage_pending' }))
+  assert.deepEqual(filtered.items.map(x => x.media_id), ['31911'])
+
+  assert.equal(taskPhase({ phase: 'storage_verify' }), '核验网盘存储')
+  assert.equal(taskProgress({ phase: 'storage_verify', storage_done: 4, storage_total: 10 }), '已核对 4 / 10 个目标')
+  assert.equal(
+    diagnosticSummary(['STORAGE_PRESENT_PENDING_SYNC', 'STORAGE_SYNC_TIMEOUT', 'STORAGE_VERIFY_PENDING']),
+    '网盘已有，待同步入库、网盘已有，同步入库超时、网盘核验待重试',
+  )
 })
