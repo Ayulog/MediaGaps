@@ -638,6 +638,37 @@ try {
     assert.equal(deletedOverride, '71446')
   })
 
+  await check('MP resource search keeps Sxx in the SDK keyword and web fallback, movies stay unqualified', async () => {
+    const queries = []
+    const catalog = synthetic(1)
+    const card = catalog.items[0]
+    const get = route => route === 'reports/catalog' ? envelope(catalog) : undefined
+    const sdk = { resources: { search: async req => { queries.push(req); return { success: true } } } }
+    for (const season of [0, 2, 12, 101]) {
+      catalog.items = [{ ...card, season, title: season === 2 ? '示例 S02' : '示例' }]
+      mount({ get, sdk })
+      await settle()
+      await click('MP 搜索')
+      assert.equal(queries.at(-1).keyword, '示例 S' + String(season).padStart(2, '0'))
+      assert.equal(queries.at(-1).media.season, season)
+    }
+    catalog.items = [{ ...card, title: '中文 & English', season: 3 }]
+    mount({ get })
+    await settle()
+    await click('MP 搜索')
+    const query = new URLSearchParams(window.location.hash.split('?')[1])
+    assert.equal(query.get('keyword'), '中文 & English S03')
+    assert.equal(query.get('season'), '3')
+    const movie = { key: 'movie:9', title: '电影', media_id: '9', media_type: 'movie',
+      eligibility: 'eligible', inventory_state: 'missing', season: 0 }
+    catalog.items = [{ ...movie, movies: [movie], actionable_targets: [movie], summary: { missing: 1 } }]
+    mount({ get, sdk })
+    await settle()
+    await click('MP 搜索')
+    assert.equal(queries.at(-1).keyword, '电影')
+    assert.equal(queries.at(-1).media.season, undefined)
+  })
+
   window.happyDOM.setURL('https://plugin-shell.moviepilot.local/')
   window.happyDOM.setInnerWidth(360)
   document.documentElement.dataset.mpShellPlatform = 'android'
@@ -689,6 +720,98 @@ try {
       throw new Error('unexpected ' + route)
     },
   }
+  await check('mobile filters expand, update results, close and reopen with previous selections', async () => {
+    mount(appHandlers)
+    await settle()
+    const panel = mounted.element.querySelector('.mg-basic-filters')
+    const toggle = mounted.element.querySelector('.mg-mobile-filter')
+    assert.equal(panel.style.display, 'none')
+    await click('筛选')
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+    assert.notEqual(panel.style.display, 'none')
+    const types = panel.querySelector('.mg-type-choices')
+    await click('电影单片', types)
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 0)
+    await click('查看 0 项结果')
+    assert.equal(panel.style.display, 'none')
+    await click('筛选')
+    assert.equal(button('电影单片', types).getAttribute('aria-pressed'), 'true')
+    await click('电视剧', types)
+    await click('更多筛选')
+    const year = mounted.element.querySelector('input[min="1800"]')
+    year.value = '2099'
+    year.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 0)
+    await click('清空筛选')
+    await click('查看 1 项结果')
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+    assert.equal(mounted.element.querySelectorAll('.mg-card').length, 1)
+  })
+
+  await check('App type and library buttons filter real cards on phones and tablets without native select popups', async () => {
+    const catalog = synthetic(2)
+    catalog.libraries.push({ id: 42, name: '电影库' })
+    const movies = [1, 2].map(id => ({
+      key: 'movie:' + id, media_type: 'movie', media_id: String(id), title: '示例电影 ' + id,
+      inventory_state: 'missing', eligibility: 'eligible', library_ids: ['42'],
+    }))
+    catalog.items.push({
+      key: 'collection:10', title: '示例合集', media_type: 'movie', movies, library_ids: [42],
+      summary: { expected: 2, missing: 2, actionable: 2 }, actionable_targets: movies,
+    })
+    for (const width of [360, 900]) {
+      window.happyDOM.setInnerWidth(width)
+      mount({ sdk, get: route => route.startsWith('reports/catalog') ? envelope(catalog) : undefined })
+      await settle()
+      if (width === 360) await click('筛选')
+      const panel = mounted.element.querySelector('.mg-basic-filters')
+      const types = panel.querySelector('[aria-label="媒体类型"]')
+      const libraries = panel.querySelector('[aria-label="媒体库筛选"]')
+      const titles = () => [...mounted.element.querySelectorAll('.mg-card h3')].map(el => el.textContent)
+      async function choose(group, name) {
+        await click(name, group)
+        assert.equal(group.querySelectorAll('[aria-pressed=true]').length, 1)
+        assert.equal(button(name, group).getAttribute('aria-pressed'), 'true')
+      }
+      await choose(types, '电视剧')
+      assert.deepEqual(titles(), ['示例剧集 100000'])
+      await choose(types, '电影合集')
+      assert.deepEqual(titles(), ['示例合集'])
+      await choose(libraries, '剧集库')
+      assert.deepEqual(titles(), [])
+      await choose(libraries, '全部媒体库')
+      assert.deepEqual(titles(), ['示例合集'])
+      await choose(types, '全部')
+      assert.equal(titles().length, 2)
+      await choose(libraries, '电影库')
+      assert.deepEqual(titles(), ['示例合集'])
+      await click('刷新报告')
+      assert.equal(button('电影库', libraries).getAttribute('aria-pressed'), 'true')
+      await choose(types, '电影单片')
+      assert.deepEqual(titles(), ['示例电影 1', '示例电影 2'])
+      await choose(types, '全部')
+      await choose(libraries, '全部媒体库')
+      assert.equal(titles().length, 2)
+    }
+    window.happyDOM.setInnerWidth(360)
+  })
+
+  await check('Android resource route includes the selected season even when the resource SDK throws', async () => {
+    const routes = []
+    const navigation = { ...sdk.navigation, push: async req => { routes.push(req); return { status: 'opened' } } }
+    mount({ ...appHandlers, sdk: { ...sdk, navigation, resources: { search() { throw new Error('UNSUPPORTED') } } } })
+    await settle()
+    await click('详情')
+    mounted.element.querySelectorAll('.mg-season-row')[1].click()
+    await settle()
+    await click('MP 搜索本季')
+    assert.equal(routes.length, 1)
+    assert.equal(routes[0].path, '/resource')
+    assert.equal(routes[0].query.keyword, '示例剧集 100000 S02')
+    assert.equal(routes[0].query.season, 2)
+  })
+
   await check('App toolbar, theme, preferences and synchronous back stack', async () => {
     mount(appHandlers)
     await settle()

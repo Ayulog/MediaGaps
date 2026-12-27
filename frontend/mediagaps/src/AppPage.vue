@@ -41,8 +41,7 @@ const request = (method: string, path: string, body?: unknown, key?: string, tim
 const pageElement = ref<HTMLElement | null>(null)
 const posterConfig = shallowRef<PosterSettings>()
 const { isAppHost, platform, theme, narrow, observe } = hostEnvironment(sdk, pageElement)
-const mobileFiltersOpen = ref(false)
-watch(narrow, value => { if (!value) mobileFiltersOpen.value = false })
+const filterToolbar = ref<InstanceType<typeof FilterToolbar> | null>(null)
 const tab = ref<'gaps' | 'ignore' | 'settings'>('gaps')
 const activityCount = ref(0)
 const loading = computed(() => activityCount.value > 0)
@@ -140,7 +139,10 @@ function recentYears(count: number) {
 const catalog = shallowRef<any>(null)
 const artwork = shallowRef<Presentation>({})
 const catalogItems = computed<AnyItem[]>(() => withPresentation(catalog.value?.items || [], artwork.value))
-const catalogLibraries = computed(() => Array.isArray(catalog.value?.libraries) ? catalog.value.libraries : [])
+const catalogLibraries = computed(() => {
+  const libraries: AnyItem[] = Array.isArray(catalog.value?.libraries) ? catalog.value.libraries : []
+  return libraries.map(lib => ({ id: String(lib.id), name: lib.name || String(lib.id) }))
+})
 const attemptedGroups = new Set<string>()
 let artworkTimer: ReturnType<typeof setTimeout> | undefined
 let artworkBusy = false
@@ -238,7 +240,7 @@ function applyCatalog(result: any, authoritative = true) {
     catalogEtag = typeof result?.etag === 'string' ? result.etag : ''
   }
   if (libraryFilter.value !== 'all' && catalogLibraries.value.length &&
-      !catalogLibraries.value.some((l: any) => l.id === libraryFilter.value)) {
+      !catalogLibraries.value.some(lib => lib.id === libraryFilter.value)) {
     libraryFilter.value = 'all'
   }
   const valid = new Set(displayItems.value.map(item => item.key))
@@ -441,7 +443,7 @@ watch(includeUpcoming, (val) => {
   selectedKeys.value = []
 })
 
-watch([searchQuery, libraryFilter, ratingMin, votesMin, unratedOnly, yearMin, yearMax, gapFilter, subscriptionFilter],
+watch([searchQuery, typeFilter, libraryFilter, ratingMin, votesMin, unratedOnly, yearMin, yearMax, gapFilter, subscriptionFilter],
   () => { selectedKeys.value = [] })
 
 watch(preferences, () => {
@@ -725,16 +727,23 @@ function nativeMedia(card: AnyItem) {
   }
 }
 
-function resourceMedia(card: AnyItem) {
-  const item = firstSeason(card)
-  return {
+function resourceSearch(item: AnyItem) {
+  const title = String(item.title || '').trim()
+  const match = item.media_type === 'tv' && /^S?(\d+)$/i.exec(String(item.season ?? '').trim())
+  const season = match ? Number(match[1]) : undefined
+  // Android's resource route only consumes keyword. Keep the numeric season
+  // as well for hosts that support structured media searches.
+  const keyword = season === undefined ? title
+    : `${title.replace(/\s+S\d+$/i, '')} S${String(season).padStart(2, '0')}`.trim()
+  const media = {
     media_source: 'themoviedb',
     media_id: String(item.media_id),
     type: item.media_type === 'movie' ? '电影' : '电视剧',
-    title: item.title,
+    title,
     year: item.year ?? undefined,
-    season: item.media_type === 'tv' && item.season !== null && item.season !== undefined ? Number(item.season) : undefined,
+    season,
   }
+  return { keyword, media }
 }
 
 async function openMpSearch(card: AnyItem) {
@@ -743,22 +752,30 @@ async function openMpSearch(card: AnyItem) {
     if (single) { card = single }
     else { await openDetail(card); showToast('请在合集详情中选择要搜索的电影', 'info'); return }
   }
-  const item = firstSeason(card)
-  const media = resourceMedia(card)
-  try {
-    if (sdk?.resources?.search) {
-      const result = await sdk.resources.search({ keyword: item.title, media })
-      if (result?.success) return
-    }
-    if (sdk?.navigation?.push) {
-      const result = await sdk.navigation.push({
-        path: '/resource',
-        query: { keyword: item.title, type: media.type, media_source: 'themoviedb', media_id: String(item.media_id), season: media.season },
-      })
-      if (result?.success) return
-    }
-  } catch {}
-  window.location.hash = '#/resource?keyword=' + encodeURIComponent(item.title)
+  const { keyword, media } = resourceSearch(firstSeason(card))
+  if (sdk?.resources?.search) {
+    try {
+      const result = await sdk.resources.search({ keyword, media })
+      if (result?.success || result?.status === 'opened' || result?.cancelled) return
+    } catch { /* Older hosts may only support route navigation. */ }
+  }
+  const query = {
+    keyword, type: media.type, media_source: media.media_source, media_id: media.media_id,
+    ...(media.season === undefined ? {} : { season: media.season }),
+  }
+  if (sdk?.navigation?.push) {
+    try {
+      const result = await sdk.navigation.push({ path: '/resource', query })
+      if (result?.success || result?.status === 'opened') return
+    } catch { /* Fall back to the browser router below. */ }
+  }
+  if (isAppHost) {
+    showToast('当前宿主无法打开 MP 资源搜索', 'warning')
+    return
+  }
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) params.set(key, String(value))
+  window.location.hash = '#/resource?' + params.toString()
 }
 
 function openedNativePage(result: any, page: string) {
@@ -893,7 +910,7 @@ function handleBack() {
   if (detail.value?.kind === 'tv' && parentTvGroupCard.value) {
     void openDetail(parentTvGroupCard.value)
   } else if (detail.value) closeDetail()
-  else if (mobileFiltersOpen.value) mobileFiltersOpen.value = false
+  else if (filterToolbar.value?.closeMobileFilters()) return true
   else if (selectedKeys.value.length) clearSelection()
   else if (tab.value !== 'gaps') switchTab('gaps')
   else return false
@@ -1129,7 +1146,6 @@ async function batchRestore(ids: string[]) {
 }
 
 function switchTab(next: 'gaps' | 'ignore' | 'settings') {
-  if (next !== 'gaps') mobileFiltersOpen.value = false
   tab.value = next
   if (next === 'ignore') void guard(loadRules, true)
   if (next === 'settings') void guard(async () => { await loadScans(); await loadSettings(); void loadScopeOptions(); void loadEpisodeGroupOverrides() }, true)
@@ -1209,7 +1225,7 @@ onUnmounted(() => {
       <button v-if="isAppHost" type="button" class="mg-back" aria-label="返回" @click="backOrClose">←</button>
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.5.6</small></h1>
+        <h1>MediaGaps <small>0.5.7</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
@@ -1248,7 +1264,9 @@ onUnmounted(() => {
       <StatsBar :summary="summary" :status-filter="statusFilter" :include-upcoming="includeUpcoming" @select-status="statusFilter = $event" />
 
       <FilterToolbar
-        v-model:mobile-open="mobileFiltersOpen"
+        ref="filterToolbar"
+        :narrow="narrow"
+        :direct-choices="isAppHost || narrow"
         :preferences="preferences"
         :libraries="catalogLibraries"
         :counts="counts"

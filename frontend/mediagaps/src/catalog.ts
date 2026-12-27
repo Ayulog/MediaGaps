@@ -52,7 +52,8 @@ export function numberOrNull(value: unknown, min = 0, max = Number.MAX_SAFE_INTE
 
 export function normalizePreferences(value: unknown): CatalogPreferences {
   const v = value && typeof value === 'object' ? value as Record<string, unknown> : {}
-  const lib = typeof v.libraryFilter === 'string' ? v.libraryFilter.trim().slice(0, 128) : ''
+  const lib = typeof v.libraryFilter === 'string' || typeof v.libraryFilter === 'number'
+    ? String(v.libraryFilter).trim().slice(0, 128) : ''
   const includeUpcoming = v.includeUpcoming === true
   let statusFilter = enumValue(v.statusFilter, ['actionable', 'all_gaps', 'covered', 'unverified', 'future', 'owned', 'all'], 'actionable')
   if (!includeUpcoming && statusFilter === 'future') statusFilter = 'actionable'
@@ -518,7 +519,7 @@ export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
   const result: CatalogItem[] = []
   const memberFilter = Boolean(hasSearch || p.unratedOnly || [p.ratingMin, p.votesMin, p.yearMin, p.yearMax].some(v => v !== null))
   for (const original of items) {
-    if (p.libraryFilter !== 'all' && !(original.library_ids || []).includes(p.libraryFilter)) continue
+    if (p.libraryFilter !== 'all' && !(original.library_ids || []).some((id: string | number) => String(id) === p.libraryFilter)) continue
     let item = original
     let searchChecked = false
     if (item.media_type === 'movie' && !item.isMovieUnit && item.movies?.length) {

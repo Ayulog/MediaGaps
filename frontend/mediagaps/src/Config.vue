@@ -84,7 +84,7 @@ onUnmounted(() => cleanup?.())
 <template>
   <section ref="rootEl" class="mg-config" :data-theme="theme" :data-app-host="isAppHost" :data-platform="platform">
     <button v-if="isAppHost" type="button" class="mg-close" aria-label="关闭设置" @click="close">关闭</button>
-    <h2>MediaGaps 设置 <small>0.5.6</small></h2>
+    <h2>MediaGaps 设置 <small>0.5.7</small></h2>
     <p class="mg-lead">支持 Emby 4.8+ 媒体库缺口核对与 115 存储自愈入库；多 Emby 选择、排除库与 CMS / STRM 同步参数可在插件页面“扫描与设置”中详细配置。</p>
 
     <div class="mg-config-checks">

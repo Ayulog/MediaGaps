@@ -11,14 +11,14 @@ const props = defineProps<{
   selectedCount: number
   catalogPreview: boolean
   mutationsReady: boolean
-  mobileOpen: boolean
+  narrow: boolean
+  directChoices: boolean
   activeFilterCount: number
   rangeError: string
   observedAt?: string | null
 }>()
 
 const emit = defineEmits<{
-  (e: 'update:mobileOpen', open: boolean): void
   (e: 'select-all'): void
   (e: 'invert'): void
   (e: 'clear-selection'): void
@@ -28,7 +28,26 @@ const emit = defineEmits<{
   (e: 'export-gaps'): void
 }>()
 
+const mediaTypes = [
+  { id: 'all', name: '全部', desktop: '全部（合集 + 剧集）' },
+  { id: 'movie', name: '电影单片', desktop: '电影（按单片）' },
+  { id: 'collection', name: '电影合集' },
+  { id: 'tv', name: '电视剧' },
+]
+const libraryOptions = computed(() => [{ id: 'all', name: '全部媒体库' }, ...props.libraries])
+
+const mobileOpen = ref(false)
+const filtersVisible = computed(() => !props.narrow || mobileOpen.value)
 const moreFilters = ref(false)
+
+function closeMobileFilters() {
+  if (!mobileOpen.value) return false
+  mobileOpen.value = false
+  return true
+}
+defineExpose({ closeMobileFilters })
+watch(() => props.narrow, () => closeMobileFilters())
+
 const mobileCount = computed(() => props.activeFilterCount + [
   props.preferences.typeFilter !== 'all', !props.preferences.groupTvSeasons,
   props.preferences.includeUpcoming, Boolean(props.preferences.secondarySort),
@@ -86,44 +105,59 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
         >
         <button v-if="localSearch" type="button" class="mg-clear" aria-label="清空搜索" @click="clearSearch">×</button>
       </div>
-      <button type="button" class="mg-mobile-filter" :aria-expanded="mobileOpen" @click="emit('update:mobileOpen', !mobileOpen)">
+      <button v-if="narrow" type="button" class="mg-mobile-filter" :aria-expanded="mobileOpen"
+        aria-controls="mg-basic-filters" @click="mobileOpen = !mobileOpen">
         {{ mobileOpen ? '收起' : '筛选' }}<b v-if="mobileCount">{{ mobileCount }}</b>
       </button>
-      <select v-model="preferences.typeFilter" aria-label="媒体类型">
-        <option value="all">全部（合集 + 剧集）</option>
-        <option value="movie">电影（按单片）</option>
-        <option value="collection">电影合集</option>
-        <option value="tv">电视剧</option>
-      </select>
-      <select v-if="libraries.length" v-model="preferences.libraryFilter" aria-label="媒体库筛选">
-        <option value="all">全部媒体库</option>
-        <option v-for="lib in libraries" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
-      </select>
-      <label class="mg-inline-check"><input v-model="preferences.groupTvSeasons" type="checkbox"> 同剧多季合并</label>
-      <label class="mg-inline-check" title="开启后显示即将上映/未播项目，并并入待补缺以便一键预订阅"><input v-model="preferences.includeUpcoming" type="checkbox"> 包含即将上映</label>
-      <select v-model="preferences.sortBy" aria-label="排序字段">
-        <option value="missing">确定缺失数量</option>
-        <option value="gaps">全部缺口数量</option>
-        <option value="unverified">待核实数量</option>
-        <option value="completion">完整率</option>
-        <option value="rating">TMDB 评分</option>
-        <option value="year">年份</option>
-        <option value="title">片名自然排序</option>
-      </select>
-      <select v-model="preferences.sortDirection" aria-label="排序方向">
-        <option value="desc">降序</option>
-        <option value="asc">升序</option>
-      </select>
-      <button type="button" :class="{ 'is-active': moreFilters }" :aria-expanded="moreFilters" @click="moreFilters = !moreFilters">
-        更多筛选{{ activeFilterCount ? ` (${activeFilterCount})` : '' }}
-      </button>
+      <div id="mg-basic-filters" v-show="filtersVisible" class="mg-basic-filters">
+        <template v-if="directChoices">
+          <div class="mg-choices mg-type-choices" role="group" aria-label="媒体类型">
+            <button v-for="type in mediaTypes" :key="type.id" type="button"
+              :aria-pressed="preferences.typeFilter === type.id" @click="preferences.typeFilter = type.id">
+              {{ type.name }}
+            </button>
+          </div>
+          <div v-if="libraries.length" class="mg-choices mg-library-choices" role="group" aria-label="媒体库筛选">
+            <button v-for="lib in libraryOptions" :key="lib.id" type="button"
+              :aria-pressed="preferences.libraryFilter === lib.id" @click="preferences.libraryFilter = lib.id">
+              {{ lib.name }}
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <select v-model="preferences.typeFilter" aria-label="媒体类型">
+            <option v-for="type in mediaTypes" :key="type.id" :value="type.id">{{ type.desktop || type.name }}</option>
+          </select>
+          <select v-if="libraries.length" v-model="preferences.libraryFilter" aria-label="媒体库筛选">
+            <option v-for="lib in libraryOptions" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
+          </select>
+        </template>
+        <label class="mg-inline-check"><input v-model="preferences.groupTvSeasons" type="checkbox"> 同剧多季合并</label>
+        <label class="mg-inline-check" title="开启后显示即将上映/未播项目，并并入待补缺以便一键预订阅"><input v-model="preferences.includeUpcoming" type="checkbox"> 包含即将上映</label>
+        <select v-model="preferences.sortBy" aria-label="排序字段">
+          <option value="missing">确定缺失数量</option>
+          <option value="gaps">全部缺口数量</option>
+          <option value="unverified">待核实数量</option>
+          <option value="completion">完整率</option>
+          <option value="rating">TMDB 评分</option>
+          <option value="year">年份</option>
+          <option value="title">片名自然排序</option>
+        </select>
+        <select v-model="preferences.sortDirection" aria-label="排序方向">
+          <option value="desc">降序</option>
+          <option value="asc">升序</option>
+        </select>
+        <button type="button" :class="{ 'is-active': moreFilters }" :aria-expanded="moreFilters" @click="moreFilters = !moreFilters">
+          更多筛选{{ activeFilterCount ? ` (${activeFilterCount})` : '' }}
+        </button>
+      </div>
       <div class="mg-view-toggle" role="group" aria-label="视图">
         <button type="button" :class="{ 'is-active': preferences.viewMode === 'grid' }" @click="preferences.viewMode = 'grid'">▦ 海报</button>
         <button type="button" :class="{ 'is-active': preferences.viewMode === 'list' }" @click="preferences.viewMode = 'list'">☷ 列表</button>
       </div>
     </div>
 
-    <div v-if="moreFilters" class="mg-more-filters">
+    <div v-if="moreFilters && filtersVisible" class="mg-more-filters">
       <label>第二排序
         <select v-model="preferences.secondarySort">
           <option value="">无</option>
@@ -191,8 +225,9 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
       </button>
     </div>
 
-    <div class="mg-select-tools">
-      <span>{{ catalogPreview ? '预览' : '显示' }} {{ displayCount }} 项<span v-if="preferences.typeFilter !== 'movie' && preferences.groupTvSeasons">（剧集按剧合并）</span></span>
+    <div v-show="filtersVisible" class="mg-select-tools">
+      <button v-if="narrow" type="button" class="mg-show-results" @click="closeMobileFilters">查看 {{ displayCount }} 项结果</button>
+      <span v-if="!narrow">{{ catalogPreview ? '预览' : '显示' }} {{ displayCount }} 项<span v-if="preferences.typeFilter !== 'movie' && preferences.groupTvSeasons">（剧集按剧合并）</span></span>
       <button type="button" :disabled="!mutationsReady" @click="emit('select-all')">全选当前结果 ({{ displayCount }})</button>
       <button type="button" :disabled="!mutationsReady" @click="emit('invert')">反选</button>
       <button v-if="selectedCount" type="button" @click="emit('clear-selection')">清空选择</button>
@@ -255,29 +290,49 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
 .mg-select-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--mg-muted); font-size: 12px; }
 .mg-select-tools button { padding: 5px 8px; font-size: 12px; }
 .mg-spacer { flex: 1; }
-.mg-mobile-filter { display: none; }
+.mg-basic-filters { display: contents; }
+.mg-choices {
+  display: flex; flex-wrap: wrap; gap: 6px; grid-column: 1 / -1; min-width: 0; max-width: 100%;
+}
+.mg-choices button {
+  min-height: 42px; padding: 7px 10px; font-size: 13px; overflow-wrap: anywhere;
+}
+.mg-type-choices button { flex: 1 0 auto; padding-inline: 6px; }
+.mg-library-choices { max-height: 152px; overflow-y: auto; padding-block: 2px; }
+.mg-library-choices button { border-radius: 22px; }
+.mg-choices button[aria-pressed=true] {
+  background: var(--mg-primary); border-color: var(--mg-accent); color: var(--mg-on-primary, #fff); font-weight: 700;
+}
+.mg-filter-panel select { appearance: auto; -webkit-appearance: menulist; }
+.mg-filter-panel button { touch-action: manipulation; }
 @media (max-width: 760px) {
   .mg-filter-panel { padding: 0; margin-bottom: 6px; border: 0; box-shadow: none; background: transparent; }
-  .mg-filter-panel.is-expanded { padding: 6px; background: var(--mg-surface); }
+  .mg-filter-panel.is-expanded { background: var(--mg-raised); }
   .mg-search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; }
   .mg-search { min-width: 0; }
   .mg-search input { padding: 7px 25px; min-height: 38px; }
   .mg-search-icon { left: 7px; top: 5px; }
   .mg-view-toggle { grid-column: 2; grid-row: 1; }
   .mg-view-toggle button, .mg-filter-panel .mg-mobile-filter { padding: 6px; min-height: 36px; font-size: 12px; }
-  .mg-mobile-filter { display: inline-flex; align-items: center; gap: 3px; grid-column: 3; grid-row: 1; }
-  .mg-mobile-filter b { border-radius: 12px; padding: 1px 4px; color: var(--mg-on-primary, #fff); background: var(--mg-primary); }
-  .mg-search-row > select, .mg-search-row > label, .mg-search-row > button:not(.mg-mobile-filter) {
-    grid-column: 1 / -1; min-width: 0; min-height: 36px;
+  .mg-filter-panel .mg-mobile-filter {
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+    grid-column: 3; grid-row: 1; min-width: 50px; min-height: 44px; font-size: 14px;
   }
-  .mg-filter-panel:not(.is-expanded) .mg-search-row > select,
-  .mg-filter-panel:not(.is-expanded) .mg-search-row > label,
-  .mg-filter-panel:not(.is-expanded) .mg-search-row > button:not(.mg-mobile-filter),
-  .mg-filter-panel:not(.is-expanded) .mg-more-filters,
-  .mg-filter-panel:not(.is-expanded) .mg-select-tools { display: none; }
+  .mg-mobile-filter[aria-expanded=true], .mg-select-tools .mg-show-results {
+    color: var(--mg-on-primary, #fff); background: var(--mg-primary); border-color: var(--mg-accent);
+  }
+  .mg-mobile-filter b { border-radius: 12px; padding: 1px 4px; color: var(--mg-on-primary, #fff); background: var(--mg-primary); }
+  .mg-basic-filters {
+    display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 6px;
+  }
+  .mg-basic-filters select, .mg-basic-filters label, .mg-basic-filters button { min-width: 0; min-height: 42px; }
+  .mg-basic-filters > select, .mg-basic-filters > button { grid-column: 1 / -1; }
+  .mg-basic-filters label { white-space: normal; }
+  .mg-more-filters { padding: 12px 6px; margin-top: 4px; }
+  .mg-select-tools .mg-show-results { flex-basis: 100%; font-size: 14px; min-height: 42px; }
   .mg-pills { margin: 5px 0 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 5px; }
   .mg-pills button { flex: none; padding: 6px 10px; min-height: 33px; font-size: 12px; }
-  .mg-select-tools { margin-top: 8px; }
+  .mg-select-tools { margin-top: 8px; padding: 6px; }
   .mg-select-tools button { min-height: 36px; }
 }
 @media (pointer: coarse) {
