@@ -31,7 +31,7 @@ const emit = defineEmits<{
   (e: 'quick-movie', target: CatalogItem): void
   (e: 'batch-movies', targets: CatalogItem[], upgrade: boolean): void
   (e: 'native-subscribe', card: CatalogItem): void
-  (e: 'mp-search', card: CatalogItem): void
+  (e: 'mp-search', card: CatalogItem, mode?: 'auto' | 'season_name' | 'season_code'): void
   (e: 'mp-detail', card: CatalogItem): void
   (e: 'manage-sub', card: CatalogItem, action: 'edit' | 'search'): void
   (e: 'refresh-group', card: CatalogItem): void
@@ -78,6 +78,43 @@ const subscriptions = computed<CatalogItem[]>(() => props.detail?.card?.subscrip
 const isTvDetail = computed(() => props.detail?.kind === 'tvgroup' || props.detail?.kind === 'tv')
 const tvMediaId = computed(() => isTvDetail.value ? String(props.detail?.card?.media_id || '') : '')
 const currentEgBadge = computed(() => props.detail?.card ? episodeGroupBadge(props.detail.card) : null)
+const numberingConflict = computed(() => {
+  const card = props.detail?.card
+  if (!card) return null
+  if (card.numbering_conflict) return card.numbering_conflict
+  if (card.isTvGroup && Array.isArray(card.seasons)) {
+    return card.seasons.find((s: CatalogItem) => Boolean(s?.numbering_conflict))?.numbering_conflict || null
+  }
+  return null
+})
+
+function openVersionPanel() {
+  if (!versionPanelOpen.value) toggleVersionPanel()
+}
+
+function optionConflictText(opt: any): string {
+  const parts: string[] = []
+  const extraSeasons: number[] = Array.isArray(opt?.extra_seasons) ? opt.extra_seasons : []
+  if (extraSeasons.length) {
+    const labels = extraSeasons.slice(0, 5).map((s: number) => `S${String(s).padStart(2, '0')}`).join('、')
+    parts.push(`多出 ${labels}${extraSeasons.length > 5 ? ` 等${extraSeasons.length}季` : ''}`)
+  }
+  const ovSeasons = (Array.isArray(opt?.seasons) ? opt.seasons : []).filter((s: any) => Number(s?.extra || 0) > 0)
+  if (ovSeasons.length) {
+    const labels = ovSeasons.slice(0, 4).map((s: any) => `S${String(s.season).padStart(2, '0')}(+${s.extra}集)`).join('、')
+    parts.push(`${labels} 超上限`)
+  }
+  return parts.join('；')
+}
+
+function shortLabel(text: unknown, limit = 14): string {
+  const s = String(text || '').trim()
+  return s.length > limit ? s.slice(0, limit - 1) + '…' : s
+}
+
+function padSeason(season: unknown): string {
+  return String(season ?? 0).padStart(2, '0')
+}
 
 function toggleVersionPanel() {
   versionPanelOpen.value = !versionPanelOpen.value
@@ -187,6 +224,17 @@ const episodeFilterLabels = computed(() =>
         <button type="button" @click="emit('close')">关闭</button>
       </div>
 
+      <section v-if="isTvDetail && numberingConflict" class="mg-conflict-box" role="alert" aria-label="季号体系错位提示">
+        <div class="mg-conflict-head">
+          <span class="mg-badge mg-badge-red">季号错位 · 疑似误报</span>
+          <b>{{ numberingConflict.summary }}</b>
+        </div>
+        <p class="mg-conflict-tip">
+          批量「一键补缺」会自动跳过本剧。请先在 Emby / 网盘核对季集编号，或点击右侧对比切换 TMDB 剧集组。
+          <button v-if="tvMediaId && !versionPanelOpen" type="button" class="mg-small" @click="openVersionPanel">对比 TMDB 版本</button>
+        </p>
+      </section>
+
       <section v-if="isTvDetail && tvMediaId" class="mg-eg-box" aria-label="TMDB 版本与剧集组">
         <div class="mg-eg-head">
           <div class="mg-eg-summary">
@@ -258,6 +306,9 @@ const episodeFilterLabels = computed(() =>
                 </div>
                 <small class="mg-muted">
                   {{ opt.season_count }} 季 / 共 {{ opt.total_episodes }} 集 · {{ seasonBreakdownText(opt.seasons) }}
+                </small>
+                <small v-if="!opt.fits && optionConflictText(opt)" class="mg-conflict-detail">
+                  冲突明细：{{ optionConflictText(opt) }}
                 </small>
               </div>
               <button
@@ -369,7 +420,10 @@ const episodeFilterLabels = computed(() =>
         </div>
         <div class="mg-season-list">
           <button v-for="season in detail.card.seasons || []" :key="season.key" type="button" class="mg-season-row" @click="emit('open-season', season)">
-            <b>第 {{ season.season }} 季</b>
+            <div class="mg-season-row-title">
+              <b>第 {{ season.season }} 季</b>
+              <small v-if="season.season_name" class="mg-season-row-name">{{ season.season_name }}</small>
+            </div>
             <span>{{ missingText(season) }}</span>
             <span>{{ season.summary?.owned || 0 }} / {{ season.summary?.expected || 0 }}</span>
           </button>
@@ -377,6 +431,14 @@ const episodeFilterLabels = computed(() =>
       </template>
 
       <template v-else>
+        <section v-if="detail.card.season_name || detail.card.season_overview" class="mg-season-info-box" aria-label="TMDB 独立季信息">
+          <div v-if="detail.card.season_name" class="mg-season-info-head">
+            <b>独立季名：{{ detail.card.season_name }}</b>
+            <span v-if="detail.card.season_name_standalone" class="mg-badge mg-badge-amber">独立片名 · 建议按季名搜种</span>
+            <span v-else class="mg-badge mg-badge-neutral">篇章副标题</span>
+          </div>
+          <p v-if="detail.card.season_overview" class="mg-season-overview">{{ detail.card.season_overview }}</p>
+        </section>
         <p class="mg-scope-note">本季补缺会创建该季的 MoviePilot 订阅，由 MP 按当前规则追踪；不限制为页面列出的少数集。</p>
         <p class="mg-muted">{{ seasonLabel(detail.card) }} · 拥有 {{ detail.card.summary?.owned || 0 }} / 应有 {{ detail.card.summary?.expected || 0 }} · {{ missingText(detail.card) }}</p>
         <div class="mg-dialog-actions">
@@ -384,7 +446,17 @@ const episodeFilterLabels = computed(() =>
           <button v-if="detail.card.storage_pending_count > 0" type="button" class="mg-sync-btn" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('storage-sync', detail.card)">{{ isBusy(detail.card.key) ? '同步中…' : '同步入库' }}</button>
           <button type="button" :disabled="loading || !mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('quick-card', detail.card, 'upgrade')">本季洗版</button>
           <button type="button" @click="emit('native-subscribe', detail.card)">MP 订阅</button>
-          <button type="button" @click="emit('mp-search', detail.card)">MP 搜索本季</button>
+          <template v-if="detail.card.season_name">
+            <template v-if="detail.card.season_name_standalone">
+              <button type="button" @click="emit('mp-search', detail.card, 'season_name')">MP 搜索「{{ shortLabel(detail.card.season_name) }}」</button>
+              <button type="button" @click="emit('mp-search', detail.card, 'season_code')">按 S{{ padSeason(detail.card.season) }} 搜索</button>
+            </template>
+            <template v-else>
+              <button type="button" @click="emit('mp-search', detail.card, 'season_code')">MP 搜索本季</button>
+              <button type="button" @click="emit('mp-search', detail.card, 'season_name')">按季名搜「{{ shortLabel(detail.card.season_name) }}」</button>
+            </template>
+          </template>
+          <button v-else type="button" @click="emit('mp-search', detail.card, 'auto')">MP 搜索本季</button>
           <button type="button" @click="emit('mp-detail', detail.card)">MP 详情</button>
           <button type="button" :disabled="!mutationsReady || isBusy(detail.card.key) || batchBusy" @click="emit('refresh-group', detail.card)">{{ isBusy(detail.card.key) ? '复核中…' : '复核入库' }}</button>
         </div>
@@ -476,6 +548,8 @@ const episodeFilterLabels = computed(() =>
 .mg-dialog-body > .mg-episode-list,
 .mg-dialog-body > .mg-episode-filters,
 .mg-dialog-body > .mg-sub-box,
+.mg-dialog-body > .mg-conflict-box,
+.mg-dialog-body > .mg-season-info-box,
 .mg-dialog-body > .mg-eg-box { margin-left: 18px; margin-right: 18px; }
 .mg-dialog-body > p { margin-top: 12px; }
 .mg-scope-note { color: var(--mg-muted); font-size: 12px; line-height: 1.5; }
@@ -489,6 +563,19 @@ const episodeFilterLabels = computed(() =>
   margin-top: 12px; padding: 10px 12px; border: 1px solid var(--mg-border);
   border-radius: 10px; background: var(--mg-raised);
 }
+.mg-conflict-box {
+  margin-top: 12px; padding: 10px 12px; border: 1px solid var(--mg-error);
+  border-radius: 10px; background: var(--mg-error-bg); color: var(--mg-text); font-size: 13px;
+}
+.mg-conflict-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mg-conflict-tip { margin: 6px 0 0; color: var(--mg-muted); font-size: 12px; line-height: 1.5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mg-conflict-detail { color: var(--mg-warning); font-size: 12px; }
+.mg-season-info-box {
+  margin-top: 12px; padding: 10px 12px; border: 1px solid var(--mg-border);
+  border-radius: 10px; background: var(--mg-raised); font-size: 13px;
+}
+.mg-season-info-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mg-season-overview { margin: 6px 0 0; color: var(--mg-muted); font-size: 12px; line-height: 1.55; }
 .mg-eg-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
 .mg-eg-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .mg-eg-head-actions { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -509,6 +596,7 @@ const episodeFilterLabels = computed(() =>
 .mg-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 7px; font-size: 11px; font-weight: 700; }
 .mg-badge-green { color: var(--mg-accent); background: var(--mg-accent-soft); }
 .mg-badge-amber { color: var(--mg-warning); background: var(--mg-warning-bg); }
+.mg-badge-red { color: var(--mg-error); background: var(--mg-error-bg); }
 .mg-badge-neutral { color: var(--mg-muted); background: var(--mg-surface); border: 1px solid var(--mg-border); }
 .mg-detail-movies { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
 .mg-detail-movie { display: flex; align-items: center; gap: 10px; padding: 9px; border: 1px solid var(--mg-border); border-radius: 10px; }
@@ -521,7 +609,9 @@ const episodeFilterLabels = computed(() =>
 .mg-detail-movie-main { min-width: 140px; flex: 1; }
 .mg-detail-movie-main p { margin: 3px 0 0; color: var(--mg-muted); font-size: 12px; }
 .mg-season-list { display: flex; flex-direction: column; gap: 7px; margin-top: 14px; margin-bottom: 16px; }
-.mg-season-row { display: grid; grid-template-columns: 90px 1fr auto; gap: 10px; text-align: left; align-items: center; }
+.mg-season-row { display: grid; grid-template-columns: minmax(90px, auto) 1fr auto; gap: 10px; text-align: left; align-items: center; }
+.mg-season-row-title { display: flex; flex-direction: column; gap: 2px; }
+.mg-season-row-name { color: var(--mg-muted); font-size: 11px; line-height: 1.3; }
 .mg-episode-filters { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .mg-episode-filters button { border-radius: 999px; background: var(--mg-raised); }
 .mg-episode-filters button.is-active { background: var(--mg-primary); border-color: var(--mg-accent); color: var(--mg-on-primary, #fff); }

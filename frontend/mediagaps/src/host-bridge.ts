@@ -67,11 +67,22 @@ export async function closeHost(sdk: any, fallback: () => void) {
   fallback()
 }
 
-export async function confirmAction(sdk: any, injected: any, content: string) {
-  const options = { title: '清理旧报告代', content, type: 'warn', confirmText: '清理', cancelText: '取消' }
+export async function confirmAction(
+  sdk: any,
+  injected: any,
+  content: string,
+  meta?: { title?: string; confirmText?: string; cancelText?: string; type?: 'warn' | 'info' },
+) {
+  const options = {
+    title: meta?.title || '清理旧报告代',
+    content,
+    type: meta?.type || 'warn',
+    confirmText: meta?.confirmText || '清理',
+    cancelText: meta?.cancelText || '取消',
+  }
   if (sdk?.ui?.confirm) return (await sdk.ui.confirm(options)) === true
   if (injected) return (await injected(options)) === true
-  if (isNativeAppHost(sdk)) throw new Error('宿主不支持确认框，未执行清理')
+  if (isNativeAppHost(sdk)) throw new Error('宿主不支持确认框，操作已取消')
   return window.confirm(content)
 }
 

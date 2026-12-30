@@ -18,6 +18,7 @@ from .cache import MetadataCache
 from .episode_groups import (
     OVERRIDE_NS, get_override, observed_tv_units,
     default_conflict_and_baseline, select_episode_group,
+    normalize_season_label, trim_season_overview,
 )
 from .recheck import TargetRecheck, topology, semantic
 
@@ -59,7 +60,7 @@ class ScanService:
                     'metadata_queue': [], 'metadata_done': 0, 'metadata_errors': 0,
                     'metadata_warnings': [], 'errors': []}
             if kind == 'poll':
-                task.update(since=since or active.get('observed_at'),
+                task.update(since=since or active.get('inventory_observed_at') or active.get('observed_at'),
                             inventory_generation=active.get('inventory_generation', active['generation']),
                             poll_started_at=utcnow(), dirty_count=0)
             tx.put('tasks', task['id'], task)
@@ -516,6 +517,8 @@ class ScanService:
         work = {'kind': 'season' if group['key'].startswith('tv:') else 'collection',
                 'season': group.get('season'), 'historical': historical,
                 'original_title': group.get('original_title'),
+                'season_name': group.get('season_name'),
+                'season_overview': group.get('season_overview'),
                 'metadata_stale': group.get('metadata_stale')}
         if group.get('episode_group'):
             work['episode_group'] = group['episode_group']
@@ -1791,6 +1794,8 @@ class ScanService:
                             'force_refresh': work.get('force_refresh', False)})
                 else:
                     default_seasons = set()
+                    series_title = data.get('name', '')
+                    series_orig = data.get('original_name') or data.get('original_title')
                     for season in data['seasons']:
                         n = season.get('season_number')
                         if type(n) is not int or n < 0:
@@ -1798,9 +1803,13 @@ class ScanService:
                         if n == 0 and not self.config['include_specials']:
                             continue
                         default_seasons.add(n)
+                        s_name = normalize_season_label(season.get('name'), n, series_title, series_orig)
+                        s_overview = trim_season_overview(season.get('overview'))
                         self._enqueue_metadata(task, {'kind': 'season', 'id': media_id, 'season': n,
-                            'title': data.get('name', ''),
-                            'original_title': data.get('original_name') or data.get('original_title'),
+                            'title': series_title,
+                            'original_title': series_orig,
+                            'season_name': s_name,
+                            'season_overview': s_overview,
                             'poster': data.get('poster_path'),
                             'historical': work.get('historical', False),
                             'force_refresh': work.get('force_refresh', False)})
@@ -1887,13 +1896,28 @@ class ScanService:
             expected = []
             series = (self.cache.get_record(series_cache_key) or {}).get('value') or {}
             orig = work.get('original_title') or series.get('original_name') or series.get('original_title')
+            s_name = work.get('season_name') or normalize_season_label(
+                data.get('name'), work.get('season'), work.get('title') or series.get('name', ''), orig
+            )
+            s_overview = work.get('season_overview') or trim_season_overview(data.get('overview'))
+            if not s_name or not s_overview:
+                for sea in (series.get('seasons') or ()):
+                    if isinstance(sea, dict) and sea.get('season_number') == work.get('season'):
+                        if not s_name:
+                            s_name = normalize_season_label(
+                                sea.get('name'), work.get('season'), work.get('title') or series.get('name', ''), orig
+                            )
+                        if not s_overview:
+                            s_overview = trim_season_overview(sea.get('overview'))
+                        break
             series_info = {'series_year': str(series.get('first_air_date') or '')[:4] or None,
                            'original_title': orig,
                            'vote_average': series.get('vote_average'), 'vote_count': series.get('vote_count')}
             for episode in data['episodes']:
                 unit = Unit(TitleKey('themoviedb', 'tv', work['id']), work['season'], episode.get('episode_number'))
                 expected.append((unit, {'title': work['title'], **series_info, 'episode_title': episode.get('name'), 'date': episode.get('air_date')}))
-            self._group(task, group_key, work['title'], work['poster'], expected, dict(work, original_title=orig))
+            self._group(task, group_key, work['title'], work['poster'], expected,
+                        dict(work, original_title=orig, season_name=s_name, season_overview=s_overview))
 
     def _ttl(self, work, data):
         if work['kind'] == 'season':
@@ -1965,6 +1989,8 @@ class ScanService:
             'historical': work.get('historical', False),
             'season': work.get('season'),
             'metadata_stale': work.get('metadata_stale'),
+            **({'season_name': work['season_name']} if work.get('season_name') else {}),
+            **({'season_overview': work['season_overview']} if work.get('season_overview') else {}),
             **({'episode_group': work['episode_group']} if work.get('episode_group') else {}),
         }
         with self.store.transaction() as tx:

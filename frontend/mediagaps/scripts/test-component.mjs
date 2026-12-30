@@ -105,3 +105,14 @@ test('silent catalog refresh sends etag and keeps existing items when backend re
   assert.equal(state.catalog.value.items.length, 1)
   assert.equal(state.catalog.value.coverage.status, 'fresh')
 })
+
+test('v0.5.8 resourceSearch prefers standalone season_name and supports explicit mode switching', () => {
+  const { state } = setup()
+  const standalone = { media_type: 'tv', media_id: '75095', title: '河西走廊', season: 2, season_name: '河西走廊之嘉峪关', season_name_standalone: true }
+  assert.equal(state.resourceSearch(standalone, 'auto').keyword, '河西走廊之嘉峪关')
+  assert.equal(state.resourceSearch(standalone, 'season_code').keyword, '河西走廊 S02')
+
+  const subtitle = { media_type: 'tv', media_id: '30984', title: '死神', season: 2, season_name: '千年血战篇', season_name_standalone: false }
+  assert.equal(state.resourceSearch(subtitle, 'auto').keyword, '死神 S02')
+  assert.equal(state.resourceSearch(subtitle, 'season_name').keyword, '死神 千年血战篇')
+})

@@ -53,7 +53,7 @@ def record_scan_result(store, config, task):
                     retries.pop('metadata', None)
                     poll_state.pop('metadata_retry_task_id', None)
                     poll_state.pop('next_metadata_retry_at', None)
-                if task.get('kind') in ('baseline', 'metadata_retry') and not work_errors:
+                if task.get('kind') == 'baseline' or (task.get('kind') == 'metadata_retry' and not work_errors):
                     tx.put('state', 'reconcile_required', {'required': True,
                         'reason': 'BASELINE_RECHECK_REQUIRED' if task['kind'] == 'baseline'
                                   else 'METADATA_RECOVERED_RECHECK'})
@@ -208,7 +208,10 @@ class ScanScheduler:
         if kind == 'poll':
             active = self.store.get('state', 'active')
             poll_state = self.store.get('state', 'poll_state', {}) or {}
-            since = _parse(poll_state.get('watermark')) or _parse(active.get('observed_at'))
+            wm = _parse(poll_state.get('watermark'))
+            inv_at = _parse(active.get('inventory_observed_at'))
+            candidates = [dt for dt in (wm, inv_at) if dt is not None]
+            since = max(candidates) if candidates else _parse(active.get('observed_at'))
             if since is None:
                 return None
             since = since - timedelta(minutes=self.config['poll_overlap_minutes'])

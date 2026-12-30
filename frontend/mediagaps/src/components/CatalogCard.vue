@@ -2,7 +2,7 @@
 import PosterImage from '../PosterImage'
 import type { PosterSettings } from '../presentation'
 import { subscriptionState, ratingOf, type CatalogItem } from '../catalog'
-import { ratingLabel, seasonLabel, missingText, seasonTags, singleTargetMovie, episodeGroupBadge } from '../formatters'
+import { ratingLabel, seasonLabel, missingText, seasonTags, singleTargetMovie, episodeGroupBadge, numberingConflictBadge } from '../formatters'
 
 defineProps<{
   card: CatalogItem
@@ -50,6 +50,9 @@ const emit = defineEmits<{
         <div class="mg-card-heading">
           <h3>{{ card.title || card.key }}</h3>
           <span v-if="card.media_type === 'tv' && card.season !== null && !card.isTvGroup" class="mg-season">{{ seasonLabel(card) }}</span>
+          <span v-if="numberingConflictBadge(card)" class="mg-badge mg-badge-red" :title="numberingConflictBadge(card)?.title">
+            {{ numberingConflictBadge(card)?.text }}
+          </span>
           <span v-if="episodeGroupBadge(card)" class="mg-badge mg-badge-eg" :title="episodeGroupBadge(card)?.locked ? '已手动锁定 TMDB 版本' : '已自动对齐 TMDB 剧集组'">
             {{ episodeGroupBadge(card)?.text }}<template v-if="episodeGroupBadge(card)?.locked"> · 锁定</template>
           </span>
@@ -77,9 +80,10 @@ const emit = defineEmits<{
             :key="season.key"
             type="button"
             class="mg-season-tag"
+            :title="season.name ? `${season.label} · ${season.name}` : season.label"
             @click.stop="emit('open-season', card.seasons.find((item: any) => item.key === season.key) || card, card)"
           >
-            {{ season.label }}
+            {{ season.label }}<template v-if="season.standalone"> · {{ season.name.length > 8 ? season.name.slice(0, 7) + '…' : season.name }}</template>
             <span v-if="season.missing">缺{{ season.missing }}</span>
             <span v-if="season.unverified" class="mg-amber">待{{ season.unverified }}</span>
             <span v-if="!season.missing && !season.unverified && season.future" class="mg-blue">未播{{ season.future }}</span>
@@ -165,6 +169,7 @@ const emit = defineEmits<{
 .mg-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 7px; font-size: 11px; font-weight: 700; }
 .mg-badge-green { color: var(--mg-accent); background: var(--mg-accent-soft); }
 .mg-badge-amber { color: var(--mg-warning); background: var(--mg-warning-bg); }
+.mg-badge-red { color: var(--mg-error); background: var(--mg-error-bg); }
 .mg-badge-blue { color: var(--mg-info); background: var(--mg-info-bg); }
 .mg-badge-eg { color: var(--mg-text); background: var(--mg-raised); border: 1px solid var(--mg-border); }
 .mg-meta { display: flex; gap: 9px; flex-wrap: wrap; margin: 0; color: var(--mg-muted); font-size: 12px; }

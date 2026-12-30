@@ -4,9 +4,138 @@ Provides a single source of truth shared between ScanService (auto-matching
 during scans/refreshes) and API (version listing + instant in-place switching).
 """
 from datetime import date
+import re
 from ..domain.models import eligibility, tmdb_season_numbers, is_countable_episode, supports_implicit_nonvirtual
 
 OVERRIDE_NS = 'episode_group_overrides'
+
+_GENERIC_SEASON_RE = re.compile(
+    r'^(?:第\s*[0-9一二三四五六七八九十百千零〇两]+\s*[季部篇辑期话集]'
+    r'|season\s*\d+|series\s*\d+|part\s*\d+|volume\s*\d+|vol\.?\s*\d+'
+    r'|book\s*\d+|cour\s*\d+|chapter\s*\d+|specials?|特别篇|特典|番外|本篇|正篇|sp)$',
+    re.I,
+)
+_SEASON_PREFIX_RE = re.compile(
+    r'^(?:第\s*[0-9一二三四五六七八九十百千零〇两]+\s*[季部]\s*[:：·\-—\s]+'
+    r'|season\s*\d+\s*[:：·\-—\s]+|series\s*\d+\s*[:：·\-—\s]+)(.+)$',
+    re.I,
+)
+
+
+def _norm_title_token(value):
+    return re.sub(r'[\s\W_]+', '', str(value or '').lower())
+
+
+def normalize_season_label(raw_name, season_number=None, series_title='', original_title=''):
+    """Return a clean distinctive season title, or None for generic labels like '第 2 季' / '本篇'."""
+    text = re.sub(r'\s+', ' ', str(raw_name or '')).strip()
+    if not text:
+        return None
+    if _GENERIC_SEASON_RE.match(text):
+        return None
+    base_tokens = {tok for tok in (_norm_title_token(series_title), _norm_title_token(original_title)) if tok}
+    norm = _norm_title_token(text)
+    if not norm or norm in base_tokens:
+        return None
+    prefixed = _SEASON_PREFIX_RE.match(text)
+    if prefixed:
+        stripped = prefixed.group(1).strip(' :：·-—')
+        if not stripped or _GENERIC_SEASON_RE.match(stripped):
+            return None
+        s_norm = _norm_title_token(stripped)
+        if not s_norm or s_norm in base_tokens:
+            return None
+        text = stripped
+    return text[:80].rstrip() if len(text) > 80 else text
+
+
+def is_standalone_season_name(season_name, series_title='', original_title=''):
+    """Return True when a distinctive season title embeds the main series title (e.g. '河西走廊之嘉峪关')."""
+    ns = _norm_title_token(season_name)
+    if not ns:
+        return False
+    for base in (series_title, original_title):
+        nb = _norm_title_token(base)
+        if len(nb) >= 2 and nb in ns and len(ns) > len(nb):
+            return True
+    return False
+
+
+def trim_season_overview(raw_overview, limit=240):
+    text = re.sub(r'\s+', ' ', str(raw_overview or '')).strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        return text[:limit - 1].rstrip() + '…'
+    return text
+
+
+def detect_numbering_conflict(observed_by_season, expected_by_season, gap_seasons,
+                              partial_gap_seasons, eg_list=None, active_eg_id=None):
+    """Detect TV season-system mismatches without flagging completed-season bonus extras."""
+    extra_seasons = sorted(
+        s for s, eps in (observed_by_season or {}).items()
+        if type(s) is int and s >= 1 and eps and s not in (expected_by_season or {})
+    )
+    overflow_seasons = []
+    for s, obs_eps in sorted((observed_by_season or {}).items()):
+        if type(s) is not int or s < 1 or not obs_eps or s not in (expected_by_season or {}):
+            continue
+        exp_eps = expected_by_season[s]
+        extra_eps = sorted(obs_eps - exp_eps)
+        if extra_eps:
+            overflow_seasons.append({
+                'season': s,
+                'count': len(extra_eps),
+                'extra_episodes': extra_eps[:10],
+                'max_expected': max(exp_eps) if exp_eps else 0,
+            })
+
+    has_extra_seasons = bool(extra_seasons)
+    has_overflow_conflict = False
+    if overflow_seasons and gap_seasons:
+        max_obs_season = max((s for s, eps in observed_by_season.items() if type(s) is int and s >= 1 and eps), default=0)
+        has_non_trailing_gap = bool(partial_gap_seasons) or any(gs < max_obs_season for gs in gap_seasons)
+        overflow_in_gap = any(ov['season'] in gap_seasons for ov in overflow_seasons)
+        alt_eg_matches = False
+        for cand in (eg_list or ()):
+            if not isinstance(cand, dict) or (active_eg_id and str(cand.get('id')) == str(active_eg_id)):
+                continue
+            c_seasons = normalize_seasons_map(cand.get('seasons'))
+            for ov in overflow_seasons:
+                c_eps = c_seasons.get(ov['season']) or ()
+                c_ep_nos = {e.get('episode_number') for e in c_eps if type(e.get('episode_number')) is int}
+                if c_ep_nos and observed_by_season.get(ov['season'], set()).issubset(c_ep_nos):
+                    alt_eg_matches = True
+                    break
+            if alt_eg_matches:
+                break
+        if overflow_in_gap or (has_non_trailing_gap and (alt_eg_matches or any(ov['count'] >= 3 for ov in overflow_seasons))):
+            has_overflow_conflict = True
+
+    if not has_extra_seasons and not has_overflow_conflict:
+        return None
+
+    codes = []
+    parts = []
+    if has_extra_seasons:
+        codes.append('SEASON_NOT_IN_TMDB')
+        labels = '、'.join(f'S{s:02d}' for s in extra_seasons[:6])
+        if len(extra_seasons) > 6:
+            labels += f' 等 {len(extra_seasons)} 季'
+        parts.append(f'本地存在当前 TMDB 版本未定义的 {labels}')
+    if has_overflow_conflict:
+        codes.append('SEASON_EPISODE_OVERFLOW')
+        ov_labels = '、'.join(f"S{ov['season']:02d}(+{ov['count']}集)" for ov in overflow_seasons[:4])
+        if len(overflow_seasons) > 4:
+            ov_labels += f' 等 {len(overflow_seasons)} 季'
+        parts.append(f'本地 {ov_labels} 超出当前 TMDB 版本集数上限')
+    return {
+        'codes': codes,
+        'extra_seasons': extra_seasons,
+        'overflow_seasons': overflow_seasons if has_overflow_conflict else [],
+        'summary': '；'.join(parts) + '（疑似分季体系不一致）',
+    }
 
 GROUP_TYPE_LABELS = {
     1: '首播顺序',

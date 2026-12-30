@@ -66,7 +66,7 @@ export function normalizePreferences(value: unknown): CatalogPreferences {
     statusFilter,
     typeFilter: enumValue(v.typeFilter, ['all', 'movie', 'collection', 'tv'], 'all'),
     libraryFilter: lib || 'all',
-    gapFilter: enumValue(v.gapFilter, ['all', 'confirmed', 'unverified', 'verified', 'storage_pending'], 'all'),
+    gapFilter: enumValue(v.gapFilter, ['all', 'confirmed', 'unverified', 'verified', 'storage_pending', 'numbering_conflict'], 'all'),
     subscriptionFilter: enumValue(v.subscriptionFilter, ['all', 'none', 'partial', 'full'], 'all'),
     seasonGapFilter: enumValue(v.seasonGapFilter, ['all', 'whole', 'partial'], 'all'),
     yearMin: numberOrNull(v.yearMin, 1800, 2200), yearMax: numberOrNull(v.yearMax, 1800, 2200),
@@ -181,11 +181,21 @@ export function effectiveActionableTargets(item: CatalogItem, includeUpcoming = 
   return uniqueTargets([...(item.actionable_targets || []), ...extra])
 }
 
-export function collectTargets(cards: CatalogItem[], upgrade = false, includeUpcoming = false): CatalogItem[] {
+export function hasNumberingConflict(item: CatalogItem | null | undefined): boolean {
+  if (!item) return false
+  if (item.numbering_conflict) return true
+  if (item.isTvGroup && Array.isArray(item.seasons)) {
+    return item.seasons.some((s: CatalogItem) => Boolean(s?.numbering_conflict))
+  }
+  return false
+}
+
+export function collectTargets(cards: CatalogItem[], upgrade = false, includeUpcoming = false, skipNumberingConflict = false): CatalogItem[] {
   const targets: CatalogItem[] = []
   for (const card of cards) {
+    if (!upgrade && skipNumberingConflict && hasNumberingConflict(card)) continue
     if (card.isTvGroup) {
-      targets.push(...collectTargets(card.seasons || [], upgrade, includeUpcoming))
+      targets.push(...collectTargets(card.seasons || [], upgrade, includeUpcoming, skipNumberingConflict))
     } else if (!upgrade) {
       // A card without actionable targets is never silently expanded into a whole season.
       targets.push(...effectiveActionableTargets(card, includeUpcoming))
@@ -248,6 +258,7 @@ function aggregateSeasons(seasons: CatalogItem[], includeUpcoming = false): Cata
   const gaps = ordered.filter(s => gapCount(s, includeUpcoming) > 0)
   const eg = first.episode_group || ordered.find(s => s.episode_group)?.episode_group || null
   const egOverride = first.episode_group_override || ordered.find(s => s.episode_group_override)?.episode_group_override || null
+  const conflict = first.numbering_conflict || ordered.find(s => s.numbering_conflict)?.numbering_conflict || null
   const storagePendingCount = ordered.reduce((acc, s) => acc + Number(s.storage_pending_count || 0), 0)
   const storageSyncState = ordered.some(s => s.storage_sync_state === 'timeout')
     ? 'timeout'
@@ -257,6 +268,7 @@ function aggregateSeasons(seasons: CatalogItem[], includeUpcoming = false): Cata
     original_title: first.original_title || ordered.find(s => s.original_title)?.original_title || null,
     ...(eg ? { episode_group: eg } : {}),
     ...(egOverride ? { episode_group_override: egOverride } : {}),
+    ...(conflict ? { numbering_conflict: conflict } : {}),
     isTvGroup: true, seasons: ordered, season: null, summary: sum,
     storage_pending_count: storagePendingCount,
     storage_sync_state: storageSyncState,
@@ -398,9 +410,9 @@ export function prepareCatalog(items: CatalogItem[], type = 'all', groupTv = tru
       } : {}),
       _search: searchDoc(
         [
-          item.title, item.original_title, item.collection_title,
+          item.title, item.original_title, item.collection_title, item.season_name,
           ...(indexedMovies || []).flatMap((m: CatalogItem) => [m.title, m.original_title]),
-          ...(item.seasons || []).flatMap((s: CatalogItem) => [s.title, s.original_title]),
+          ...(item.seasons || []).flatMap((s: CatalogItem) => [s.title, s.original_title, s.season_name]),
         ],
         [
           item.media_id, item.year,
@@ -471,6 +483,7 @@ function matchingCollection(card: CatalogItem, p: CatalogPreferences, parsed: Pa
     if (p.gapFilter === 'unverified' && state !== 'unverified') return false
     if (p.gapFilter === 'verified' && state === 'unverified') return false
     if (p.gapFilter === 'storage_pending' && m.storage_state !== 'present') return false
+    if (p.gapFilter === 'numbering_conflict') return false
     if (p.subscriptionFilter === 'none' && hasSubscription) return false
     if (p.subscriptionFilter === 'full' && !hasSubscription) return false
     return true
@@ -536,6 +549,7 @@ export function queryCatalog(items: CatalogItem[], input: CatalogPreferences) {
     if (p.gapFilter === 'unverified' && !(s.unverified > 0)) continue
     if (p.gapFilter === 'verified' && s.unverified > 0) continue
     if (p.gapFilter === 'storage_pending' && !(Number(item.storage_pending_count || 0) > 0)) continue
+    if (p.gapFilter === 'numbering_conflict' && !hasNumberingConflict(item)) continue
     if (p.subscriptionFilter !== 'all' && subscriptionState(item) !== p.subscriptionFilter) continue
     if (p.seasonGapFilter !== 'all') {
       const seasons = item.isTvGroup ? item.seasons : [item]
@@ -601,6 +615,7 @@ function csvEpRanges(values: number[]): string {
 }
 
 function csvGapSummary(item: CatalogItem): string {
+  const conflictSuffix = hasNumberingConflict(item) ? ' [季号错位]' : ''
   if (item.isTvGroup) {
     const parts = (item.seasons || [])
       .filter((s: CatalogItem) => (s.summary?.missing || 0) + (s.summary?.unverified || 0) > 0)
@@ -608,18 +623,20 @@ function csvGapSummary(item: CatalogItem): string {
         const bits: string[] = []
         if (s.summary?.missing) bits.push(`缺${s.summary.missing}`)
         if (s.summary?.unverified) bits.push(`待核实${s.summary.unverified}`)
-        return `S${String(s.season ?? 0).padStart(2, '0')} ${bits.join('/')}`
+        const sName = s.season_name ? `「${s.season_name}」` : ''
+        return `S${String(s.season ?? 0).padStart(2, '0')}${sName} ${bits.join('/')}`
       })
-    if (parts.length) return parts.join('; ')
-    return item.summary?.future ? `未播 ${item.summary.future} 集` : '完整'
+    if (parts.length) return parts.join('; ') + conflictSuffix
+    return (item.summary?.future ? `未播 ${item.summary.future} 集` : '完整') + conflictSuffix
   }
   if (item.media_type === 'tv') {
     const parts: string[] = []
+    if (item.season_name) parts.push(`「${item.season_name}」`)
     if ((item.missing_episodes || []).length) parts.push(`缺 ${csvEpRanges(item.missing_episodes)}`)
     if ((item.storage_pending_episodes || []).length) parts.push(`存储待入库 ${csvEpRanges(item.storage_pending_episodes)}`)
     if ((item.unverified_episodes || []).length) parts.push(`待核实 ${csvEpRanges(item.unverified_episodes)}`)
     if ((item.future_episodes || []).length) parts.push(`未播 ${csvEpRanges(item.future_episodes)}`)
-    return parts.join('; ') || '完整'
+    return (parts.join('; ') || '完整') + conflictSuffix
   }
   if (item.isMovieUnit) {
     if (item.eligibility === 'future') return `即将上映${item.date ? ` ${item.date}` : ''}`

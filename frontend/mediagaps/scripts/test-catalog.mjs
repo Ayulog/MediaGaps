@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
   chunkTargets, singleMovieCard, subscriptionState, parseSearchQuery, formatCatalogCsv } from '../src/catalog.ts'
-import { taskKindLabel, taskPhase, taskProgress, isSubscriptionActiveState, diagnosticSummary, missingText } from '../src/formatters.ts'
+import { taskKindLabel, taskPhase, taskProgress, isSubscriptionActiveState, diagnosticSummary, missingText, seasonLabel, numberingConflictBadge } from '../src/formatters.ts'
 import { pinyinTokens } from '../src/pinyin.ts'
 import { client, PluginApiError } from '../src/api.ts'
 import { createRefreshCoordinator } from '../src/refresh-coordinator.ts'
@@ -524,4 +524,56 @@ test('v0.5.5 storage_pending filter, multi-season aggregation, missingText, and 
     diagnosticSummary(['STORAGE_PRESENT_PENDING_SYNC', 'STORAGE_SYNC_TIMEOUT', 'STORAGE_VERIFY_PENDING']),
     '网盘已有，待同步入库、网盘已有，同步入库超时、网盘核验待重试',
   )
+})
+
+test('v0.5.8 numbering_conflict filter, batch skip, distinctive season_name search and formatting', () => {
+  const hxS1 = season(75095, 1, {
+    title: '河西走廊',
+    summary: { expected: 10, owned: 10, missing: 0, unverified: 0, completion: 1 },
+    actionable_targets: [],
+  })
+  const hxS2 = season(75095, 2, {
+    title: '河西走廊',
+    season_name: '河西走廊之嘉峪关',
+    season_name_standalone: true,
+    season_overview: '《河西走廊之嘉峪关》作为纪录片《河西走廊》续篇之一。',
+    summary: { expected: 6, owned: 0, missing: 6, unverified: 0, completion: 0 },
+    missing_episodes: [1, 2, 3, 4, 5, 6],
+  })
+  const bleachConflict = {
+    codes: ['SEASON_NOT_IN_TMDB'],
+    extra_seasons: [3, 4],
+    overflow_seasons: [],
+    summary: '本地存在当前 TMDB 版本未定义的 S03、S04（疑似分季体系不一致）',
+  }
+  const bleachS2 = season(30984, 2, {
+    title: '死神',
+    season_name: '千年血战篇',
+    numbering_conflict: bleachConflict,
+    summary: { expected: 50, owned: 13, missing: 0, unverified: 37, completion: null },
+    unverified_episodes: [14, 15],
+  })
+
+  const prepared = prepareCatalog([hxS1, hxS2, bleachS2], 'tv', true)
+  const hxCard = prepared.find(x => x.media_id === '75095')
+  const bleachCard = prepared.find(x => x.media_id === '30984')
+
+  // Pinyin & Chinese search matches distinctive season_name ('嘉峪关' / 'jyg')
+  assert.deepEqual(queryCatalog(prepared, prefs({ searchQuery: '嘉峪关' })).items.map(x => x.media_id), ['75095'])
+  assert.deepEqual(queryCatalog(prepared, prefs({ searchQuery: 'jyg' })).items.map(x => x.media_id), ['75095'])
+
+  // gapFilter = 'numbering_conflict' isolates Bleach only
+  assert.deepEqual(queryCatalog(prepared, prefs({ gapFilter: 'numbering_conflict' })).items.map(x => x.media_id), ['30984'])
+
+  // Batch fill with skipNumberingConflict=true skips Bleach while keeping Hexi Corridor
+  assert.deepEqual(collectTargets([hxCard, bleachCard], false, false, true).map(t => t.media_id), ['75095'])
+  // Explicit single-card fill (skipNumberingConflict=false) still allows Bleach after confirmation
+  assert.deepEqual(collectTargets([bleachCard], false, false, false).map(t => t.media_id), ['30984'])
+
+  // Formatters & CSV expose season_name and conflict badge
+  assert.equal(seasonLabel(hxS2), '第 2 季 · 河西走廊之嘉峪关')
+  assert.ok(missingText(hxCard).includes('S02「河西走廊之嘉峪关」'))
+  assert.equal(numberingConflictBadge(bleachCard)?.text, '季号错位')
+  assert.ok(formatCatalogCsv([hxCard, bleachCard]).includes('河西走廊之嘉峪关'))
+  assert.ok(formatCatalogCsv([hxCard, bleachCard]).includes('[季号错位]'))
 })

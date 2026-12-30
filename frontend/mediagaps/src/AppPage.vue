@@ -3,7 +3,7 @@ import { ref, shallowRef, markRaw, reactive, toRefs, computed, watch, onMounted,
 import { client } from './api'
 import { withPresentation, needsPresentation, readHostPresentation, posterSettings, type PosterSettings, type Presentation } from './presentation'
 import {
-  DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets,
+  DEFAULT_PREFERENCES, normalizePreferences, prepareCatalog, queryCatalog, collectTargets, hasNumberingConflict,
   uniqueTargets, targetFromMovie, targetKey, chunkTargets, numberOrNull, formatCatalogCsv,
 } from './catalog'
 import { hostEnvironment, hostSnapshot, closeHost, confirmAction, exportTextFile, triggerHaptic } from './host-bridge'
@@ -320,7 +320,8 @@ const counts = computed(() => catalogQuery.value.counts)
 const displayItems = computed(() => catalogQuery.value.items)
 const selectedKeySet = computed(() => new Set(selectedKeys.value))
 const selectedCards = computed(() => displayItems.value.filter(item => selectedKeySet.value.has(item.key)))
-const selectedFillTargets = computed(() => collectTargets(selectedCards.value, false, includeUpcoming.value))
+const selectedConflictCards = computed(() => selectedCards.value.filter(card => hasNumberingConflict(card)))
+const selectedFillTargets = computed(() => collectTargets(selectedCards.value, false, includeUpcoming.value, true))
 const selectedUpgradeTargets = computed(() => collectTargets(selectedCards.value, true, includeUpcoming.value))
 const renderedItems = computed(() => displayItems.value.slice(0, renderLimit.value))
 const ratingQuery = computed(() => numberOrNull(ratingMin.value) !== null || numberOrNull(votesMin.value) !== null ||
@@ -515,11 +516,18 @@ function requestKey() {
   return globalThis.crypto?.randomUUID?.() || `mg-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgrade' = 'fill_gap', force = false) {
+async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgrade' = 'fill_gap', force = false, skippedConflicts = 0) {
   if (batchProgress.value) { showToast('上一批操作仍在处理，请等待结果', 'info'); return null }
   if (!requireCurrentCatalog()) return null
   const unique = uniqueTargets(targets)
-  if (!unique.length) { showToast(intent === 'upgrade' ? '所选项目没有已拥有的洗版目标' : '没有可补缺的目标', 'info'); return null }
+  if (!unique.length) {
+    if (skippedConflicts > 0 && intent === 'fill_gap') {
+      showToast(`所选 ${skippedConflicts} 项均存在季号错位，批量补缺已自动跳过；请进入详情核对后再单独提交`, 'warning')
+    } else {
+      showToast(intent === 'upgrade' ? '所选项目没有已拥有的洗版目标' : '没有可补缺的目标', 'info')
+    }
+    return null
+  }
   void triggerHaptic(sdk)
   const chunks = chunkTargets(unique, 20)
   const outcomes: AnyItem[] = []
@@ -560,15 +568,31 @@ async function quickSubscribeTargets(targets: any[], intent: 'fill_gap' | 'upgra
     const created = outcomes.filter(r => r.status === 'CREATED').length
     const skipped = outcomes.filter(r => r.status === 'SKIPPED_EXISTING').length
     const failed = outcomes.length - created - skipped
-    showToast(`${intent === 'upgrade' ? '洗版' : '补缺'}：创建 ${created}，已存在 ${skipped}${failed ? `，需处理 ${failed}` : ''}`, failed ? 'warning' : 'success')
+    const conflictNote = skippedConflicts > 0 ? `，已跳过 ${skippedConflicts} 项季号错位` : ''
+    showToast(`${intent === 'upgrade' ? '洗版' : '补缺'}：创建 ${created}，已存在 ${skipped}${failed ? `，需处理 ${failed}` : ''}${conflictNote}`, (failed || skippedConflicts) ? 'warning' : 'success')
     catalogEtag = ''
     await refreshCatalog(true, true)
     return { created, skipped, failed, items: outcomes }
   } finally { batchProgress.value = null }
 }
 
+async function confirmIfNumberingConflict(card: AnyItem): Promise<boolean> {
+  if (!hasNumberingConflict(card)) return true
+  const conflict = card.numbering_conflict || (card.seasons || []).find((s: AnyItem) => s?.numbering_conflict)?.numbering_conflict
+  const summaryText = conflict?.summary ? `（${conflict.summary}）` : ''
+  return await confirmAction(
+    sdk,
+    hostConfirm,
+    `「${card.title || card.key}」检测到季号体系错位${summaryText}，直接订阅可能导致重复下载。建议先核对 Emby 季号或在详情中切换 TMDB 版本。仍要继续提交？`,
+    { title: '检测到季号体系错位', confirmText: '仍要继续', cancelText: '先去核对', type: 'warn' },
+  )
+}
+
 async function quickCard(card: AnyItem, intent: 'fill_gap' | 'upgrade' = 'fill_gap') {
-  await cardAction(card.key, async () => { await quickSubscribeTargets(collectTargets([card], intent === 'upgrade', includeUpcoming.value), intent) })
+  await cardAction(card.key, async () => {
+    if (intent === 'fill_gap' && (!await confirmIfNumberingConflict(card) || disposed)) return
+    await quickSubscribeTargets(collectTargets([card], intent === 'upgrade', includeUpcoming.value), intent)
+  })
 }
 
 async function quickMovieTarget(target: AnyItem) {
@@ -586,10 +610,13 @@ async function batchQuick(intent: 'fill_gap' | 'upgrade') {
   const cards = selectedCards.value
   if (!cards.length) return
   await guard(async () => {
-    const result = await quickSubscribeTargets(collectTargets(cards, intent === 'upgrade', includeUpcoming.value), intent)
+    const skipConflicts = intent === 'fill_gap'
+    const skippedConflictCount = skipConflicts ? cards.filter(card => hasNumberingConflict(card)).length : 0
+    const targets = collectTargets(cards, intent === 'upgrade', includeUpcoming.value, skipConflicts)
+    const result = await quickSubscribeTargets(targets, intent, false, skippedConflictCount)
     if (!result) return
     const failed = new Set(result.items.filter(r => !['CREATED', 'SKIPPED_EXISTING'].includes(r.status)).map(r => targetKey(r.originalTarget)))
-    selectedKeys.value = cards.filter(card => collectTargets([card], intent === 'upgrade', includeUpcoming.value).some(target => failed.has(targetKey(target)))).map(card => card.key)
+    selectedKeys.value = cards.filter(card => collectTargets([card], intent === 'upgrade', includeUpcoming.value, skipConflicts).some(target => failed.has(targetKey(target)))).map(card => card.key)
   })
 }
 
@@ -727,14 +754,23 @@ function nativeMedia(card: AnyItem) {
   }
 }
 
-function resourceSearch(item: AnyItem) {
+function resourceSearch(item: AnyItem, mode: 'auto' | 'season_name' | 'season_code' = 'auto') {
   const title = String(item.title || '').trim()
   const match = item.media_type === 'tv' && /^S?(\d+)$/i.exec(String(item.season ?? '').trim())
   const season = match ? Number(match[1]) : undefined
+  const seasonName = item.media_type === 'tv' ? String(item.season_name || '').trim() : ''
+  const useSeasonName = Boolean(seasonName) && (
+    mode === 'season_name' || (mode === 'auto' && Boolean(item.season_name_standalone))
+  )
   // Android's resource route only consumes keyword. Keep the numeric season
   // as well for hosts that support structured media searches.
-  const keyword = season === undefined ? title
-    : `${title.replace(/\s+S\d+$/i, '')} S${String(season).padStart(2, '0')}`.trim()
+  let keyword: string
+  if (useSeasonName) {
+    keyword = item.season_name_standalone ? seasonName : `${title} ${seasonName}`.trim()
+  } else {
+    keyword = season === undefined ? title
+      : `${title.replace(/\s+S\d+$/i, '')} S${String(season).padStart(2, '0')}`.trim()
+  }
   const media = {
     media_source: 'themoviedb',
     media_id: String(item.media_id),
@@ -746,13 +782,13 @@ function resourceSearch(item: AnyItem) {
   return { keyword, media }
 }
 
-async function openMpSearch(card: AnyItem) {
+async function openMpSearch(card: AnyItem, mode: 'auto' | 'season_name' | 'season_code' = 'auto') {
   if (card.media_type === 'movie' && !card.isMovieUnit) {
     const single = singleTargetMovie(card)
     if (single) { card = single }
     else { await openDetail(card); showToast('请在合集详情中选择要搜索的电影', 'info'); return }
   }
-  const { keyword, media } = resourceSearch(firstSeason(card))
+  const { keyword, media } = resourceSearch(firstSeason(card), mode)
   if (sdk?.resources?.search) {
     try {
       const result = await sdk.resources.search({ keyword, media })
@@ -804,6 +840,7 @@ async function openNativeSubscribe(card: AnyItem) {
     }
   }
   await cardAction(card.key, async () => {
+    if (!await confirmIfNumberingConflict(card) || disposed) return
     const media = nativeMedia(card)
     if (nativeSubscribeFn) {
       try {
@@ -1225,7 +1262,7 @@ onUnmounted(() => {
       <button v-if="isAppHost" type="button" class="mg-back" aria-label="返回" @click="backOrClose">←</button>
       <div>
         <span class="mg-eyebrow">EMBY MEDIA GAPS</span>
-        <h1>MediaGaps <small>0.5.7</small></h1>
+        <h1>MediaGaps <small>0.5.8</small></h1>
         <p>从已有收藏中直接看到缺口，点一下补缺，或交给 MoviePilot 搜索与订阅。</p>
       </div>
       <div class="mg-header-actions">
@@ -1387,8 +1424,10 @@ onUnmounted(() => {
     />
 
     <div v-if="selectedCards.length && tab === 'gaps' && !catalogPreview" ref="batchBar" class="mg-batch-bar">
-      <span>已选 {{ selectedCards.length }} 个项目（包含 {{ selectedFillTargets.length }} 个待订阅目标）</span>
-      <button type="button" class="mg-primary" :disabled="loading || !!batchProgress || !mutationsReady || !selectedFillTargets.length" @click="batchQuick('fill_gap')">
+      <span>
+        已选 {{ selectedCards.length }} 个项目（包含 {{ selectedFillTargets.length }} 个待订阅目标<template v-if="selectedConflictCards.length">，将自动跳过 {{ selectedConflictCards.length }} 项季号错位</template>）
+      </span>
+      <button type="button" class="mg-primary" :disabled="loading || !!batchProgress || !mutationsReady || (!selectedFillTargets.length && !selectedConflictCards.length)" @click="batchQuick('fill_gap')">
         一键批量补缺 ({{ selectedFillTargets.length }})
       </button>
       <button type="button" :disabled="loading || !!batchProgress || !mutationsReady || !selectedUpgradeTargets.length" @click="batchQuick('upgrade')">

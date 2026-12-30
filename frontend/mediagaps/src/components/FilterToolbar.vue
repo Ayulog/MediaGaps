@@ -185,6 +185,7 @@ onUnmounted(() => { if (searchTimer) clearTimeout(searchTimer) })
           <option value="all">不限</option>
           <option value="confirmed">有确定缺失</option>
           <option value="storage_pending">含存储已有待入库</option>
+          <option value="numbering_conflict">含季号错位（疑似误报）</option>
           <option value="unverified">含待核实</option>
           <option value="verified">无待核实</option>
         </select>

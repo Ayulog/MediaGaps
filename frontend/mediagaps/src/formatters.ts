@@ -36,7 +36,21 @@ export function ratingLabel(card: CatalogItem): string {
 }
 
 export function seasonLabel(item: CatalogItem): string {
-  return item.season === null || item.season === undefined ? '' : `第 ${item.season} 季`
+  if (item.season === null || item.season === undefined) return ''
+  const base = `第 ${item.season} 季`
+  return item.season_name ? `${base} · ${item.season_name}` : base
+}
+
+export function numberingConflictBadge(item: CatalogItem): { text: string; title: string } | null {
+  const conflict = item?.numbering_conflict
+    || (item?.isTvGroup && Array.isArray(item.seasons)
+      ? item.seasons.find((s: CatalogItem) => Boolean(s?.numbering_conflict))?.numbering_conflict
+      : null)
+  if (!conflict) return null
+  return {
+    text: '季号错位',
+    title: String(conflict.summary || '本地季集编号与 TMDB 不一致，疑似误报'),
+  }
 }
 
 export function episodeGroupBadge(item: CatalogItem): { text: string; locked: boolean } | null {
@@ -79,7 +93,9 @@ export function missingText(item: CatalogItem): string {
       if (season.summary?.missing) bits.push(`缺${season.summary.missing}`)
       if (sp) bits.push(`待入库${sp}`)
       if (otherUnv) bits.push(`待核实${otherUnv}`)
-      return `S${String(season.season ?? 0).padStart(2, '0')} ${bits.join('/')}`
+      const rawName = String(season.season_name || '').trim()
+      const shortName = rawName ? `「${rawName.length > 14 ? rawName.slice(0, 13) + '…' : rawName}」` : ''
+      return `S${String(season.season ?? 0).padStart(2, '0')}${shortName} ${bits.join('/')}`
     })
     if (parts.length) return `${parts.join(' · ')}${item.seasons?.length > 4 ? ' · 更多见详情' : ''}`
     if (item.summary?.future) return `${item.seasons?.length || 0} 季 · 另有 ${item.summary.future} 集即将播出`
@@ -90,16 +106,17 @@ export function missingText(item: CatalogItem): string {
     const storagePending = item.storage_pending_episodes || []
     const unverified = item.unverified_episodes || []
     const future = item.future_episodes || []
+    const namePrefix = item.season_name ? `「${item.season_name}」· ` : ''
     if (!missing.length && !storagePending.length && !unverified.length) {
-      if (future.length) return `未播 ${future.length} 集：${episodeRanges(future)}`
-      return item.summary?.unverified ? '含未确认条目' : '本季已完整'
+      if (future.length) return `${namePrefix}未播 ${future.length} 集：${episodeRanges(future)}`
+      return `${namePrefix}${item.summary?.unverified ? '含未确认条目' : '本季已完整'}`
     }
     const parts: string[] = []
     if (missing.length) parts.push(`缺 ${missing.length} 集：${episodeRanges(missing)}`)
     if (storagePending.length) parts.push(`存储已有待入库 ${storagePending.length} 集：${episodeRanges(storagePending)}`)
     if (unverified.length) parts.push(`待核实 ${unverified.length} 集：${episodeRanges(unverified)}`)
     if (future.length) parts.push(`未播 ${future.length} 集`)
-    return parts.join(' · ')
+    return `${namePrefix}${parts.join(' · ')}`
   }
   if (item.isMovieUnit) {
     const stateText = item.eligibility === 'future'
@@ -136,6 +153,8 @@ export function seasonTags(item: CatalogItem) {
   return (item.seasons || []).slice(0, 8).map((season: CatalogItem) => ({
     key: season.key,
     label: `S${String(season.season ?? 0).padStart(2, '0')}`,
+    name: String(season.season_name || ''),
+    standalone: Boolean(season.season_name_standalone),
     missing: season.summary?.missing || 0,
     unverified: season.summary?.unverified || 0,
     future: season.summary?.future || 0,

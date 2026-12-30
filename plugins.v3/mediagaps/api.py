@@ -29,6 +29,8 @@ from .services.diagnostics import build_bundle
 from .services.episode_groups import (
     OVERRIDE_NS, get_override, group_type_label, observed_tv_units,
     normalize_seasons_map, evaluate_seasons_map, select_episode_group,
+    normalize_season_label, is_standalone_season_name, trim_season_overview,
+    detect_numbering_conflict,
 )
 
 
@@ -620,7 +622,7 @@ class API:
         if coverage:
             coverage._load(ttl)
         catalog_rev = int(active.get('catalog_revision', 0))
-        key = ('catalog-v9', scope_id, active.get('generation'),
+        key = ('catalog-v10', scope_id, active.get('generation'),
                catalog_rev, self.plugin.context.get('ignore_revision'), getattr(coverage, 'revision', None))
         etag = digest(list(key))[:24]
         if client_etag and client_etag == etag:
@@ -680,6 +682,94 @@ class API:
             for rec in self.store.list_all(OVERRIDE_NS)
             if isinstance(rec, dict) and rec.get('media_id') and rec.get('mode') in ('default', 'group')
         }
+        # Pre-compute TV season-system numbering conflicts & cached season metadata without upstream I/O.
+        inv_gen = active.get('inventory_generation') or active.get('generation')
+        server_ver = (active.get('server') or {}).get('version')
+        multi_ep_limit = self.plugin.config.get('multi_episode_limit', 100)
+        tv_expected_by_mid = {}
+        tv_gaps_by_mid = {}
+        tv_partial_gaps_by_mid = {}
+        tv_active_eg_by_mid = {}
+        for grp in groups:
+            if grp.get('historical') or not grp['key'].startswith('tv:'):
+                continue
+            rows_g = grp.get('rows') or []
+            mid_g = str((rows_g[0].get('media_id') if rows_g else None) or grp['key'].split(':')[1])
+            s_num = grp.get('season')
+            if type(s_num) is int and s_num >= 1:
+                tv_expected_by_mid.setdefault(mid_g, {})[s_num] = {
+                    r['episode'] for r in rows_g if type(r.get('episode')) is int and r['episode'] >= 1
+                }
+                gs = grp.get('summary') or {}
+                if (gs.get('missing') or 0) + (gs.get('unverified') or 0) > 0:
+                    tv_gaps_by_mid.setdefault(mid_g, set()).add(s_num)
+                    if (gs.get('owned') or 0) > 0:
+                        tv_partial_gaps_by_mid.setdefault(mid_g, set()).add(s_num)
+            if isinstance(grp.get('episode_group'), dict) and grp['episode_group'].get('id'):
+                tv_active_eg_by_mid.setdefault(mid_g, str(grp['episode_group']['id']))
+
+        tv_conflicts = {}
+        if inv_gen and tv_expected_by_mid:
+            title_items_by_mid = {}
+            if hasattr(self.store, 'records_with_prefixes'):
+                for tk, doc in self.store.records_with_prefixes('title_items:' + inv_gen, ('themoviedb:tv:',)):
+                    parts_tk = str(tk).split(':')
+                    if len(parts_tk) >= 3:
+                        title_items_by_mid[parts_tk[-1]] = (doc or {}).get('items') or ()
+            for mid_g, exp_map in tv_expected_by_mid.items():
+                if mid_g in title_items_by_mid:
+                    t_items = title_items_by_mid[mid_g]
+                elif not hasattr(self.store, 'records_with_prefixes'):
+                    doc = self.store.get('title_items:' + inv_gen, f'themoviedb:tv:{mid_g}', {'items': []}) or {}
+                    t_items = doc.get('items') or ()
+                else:
+                    t_items = ()
+                if not t_items:
+                    continue
+                obs_units = observed_tv_units(t_items, emby_version=server_ver, multi_episode_limit=multi_ep_limit)
+                if not obs_units:
+                    continue
+                obs_by_s = {}
+                for s_n, ep_n in obs_units:
+                    obs_by_s.setdefault(s_n, set()).add(ep_n)
+                eg_rec = self.store.get('cache:metadata', f'episode_groups:{mid_g}')
+                eg_list = (eg_rec or {}).get('value') if isinstance(eg_rec, dict) else None
+                conflict = detect_numbering_conflict(
+                    obs_by_s, exp_map,
+                    tv_gaps_by_mid.get(mid_g, set()),
+                    tv_partial_gaps_by_mid.get(mid_g, set()),
+                    eg_list=eg_list if isinstance(eg_list, list) else None,
+                    active_eg_id=tv_active_eg_by_mid.get(mid_g),
+                )
+                if conflict:
+                    tv_conflicts[mid_g] = conflict
+
+        title_meta_cache = {}
+
+        def _cached_season_meta(mid_s, s_num, series_title, orig_title):
+            if mid_s not in title_meta_cache:
+                rec = self.store.get('cache:metadata', f'title:themoviedb:tv:{mid_s}')
+                val = (rec or {}).get('value') if isinstance(rec, dict) else None
+                s_map = {}
+                if isinstance(val, dict) and isinstance(val.get('seasons'), list):
+                    for sea in val['seasons']:
+                        if isinstance(sea, dict) and type(sea.get('season_number')) is int:
+                            s_map[sea['season_number']] = sea
+                title_meta_cache[mid_s] = s_map
+            sea = title_meta_cache[mid_s].get(s_num) if type(s_num) is int else None
+            raw_name = sea.get('name') if isinstance(sea, dict) else None
+            raw_overview = sea.get('overview') if isinstance(sea, dict) else None
+            if not raw_name and not raw_overview and type(s_num) is int:
+                s_rec = self.store.get('cache:metadata', f'season:{mid_s}:{s_num}')
+                s_val = (s_rec or {}).get('value') if isinstance(s_rec, dict) else None
+                if isinstance(s_val, dict):
+                    raw_name = s_val.get('name')
+                    raw_overview = s_val.get('overview')
+            return (
+                normalize_season_label(raw_name, s_num, series_title, orig_title),
+                trim_season_overview(raw_overview),
+            )
+
         catalog_items = []
         for group in groups:
             rows = group.get('rows') or []
@@ -803,18 +893,37 @@ class API:
             for r in rows:
                 for ref in r.get('evidence_refs') or ():
                     lib_ids.update(ref.get('library_ids') or [])
+            item_title = group.get('title') or group['key']
+            item_orig = group.get('original_title') or first_row.get('original_title')
+            season_name = None
+            season_overview = None
+            season_name_standalone = False
+            if is_tv and type(season) is int and season >= 1:
+                season_name = normalize_season_label(group.get('season_name'), season, item_title, item_orig)
+                season_overview = trim_season_overview(group.get('season_overview'))
+                if not season_name or not season_overview:
+                    fb_name, fb_overview = _cached_season_meta(group_media_id, season, item_title, item_orig)
+                    season_name = season_name or fb_name
+                    season_overview = season_overview or fb_overview
+                if season_name:
+                    season_name_standalone = is_standalone_season_name(season_name, item_title, item_orig)
+            numbering_conflict = tv_conflicts.get(group_media_id) if is_tv else None
             catalog_items.append({
                 'key': group['key'],
                 'media_source': media_source,
                 'media_type': media_type,
                 'media_id': group_media_id,
-                'title': group.get('title') or group['key'],
-                'original_title': group.get('original_title') or first_row.get('original_title'),
+                'title': item_title,
+                'original_title': item_orig,
                 'year': first_row.get('series_year', group_year) if is_tv else group_year,
                 'vote_average': first_row.get('vote_average') if is_tv else None,
                 'vote_count': first_row.get('vote_count') if is_tv else None,
                 'poster': group.get('poster'),
                 'season': season,
+                **({'season_name': season_name} if season_name else {}),
+                **({'season_overview': season_overview} if season_overview else {}),
+                **({'season_name_standalone': True} if season_name_standalone else {}),
+                **({'numbering_conflict': numbering_conflict} if numbering_conflict else {}),
                 **({'episode_group': group_eg} if group_eg else {}),
                 **({'episode_group_override': {
                     'mode': series_override['mode'],
@@ -1513,6 +1622,7 @@ class API:
                 'eligible': len(elig_nos),
                 'missing': len(elig_nos - obs),
                 'future': len(future_nos),
+                'extra': len(obs - ep_nos),
             })
         return rows
 
@@ -1592,6 +1702,7 @@ class API:
             'future_count': default_metrics['future_count'],
             'fits': default_metrics['fits'],
             'extra_count': default_metrics['extra_count'],
+            'extra_seasons': sorted(s for s, eps in obs_by_season.items() if type(s) is int and s >= 1 and eps and s not in default_seasons_map),
             'fully_satisfied': default_metrics['fully_satisfied'],
             'all_observed_seasons_exact': default_metrics['all_observed_seasons_exact'],
             'seasons': self._season_summary_list(default_seasons_map, obs_by_season, today, buffer_days),
@@ -1619,6 +1730,7 @@ class API:
                 'future_count': m['future_count'],
                 'fits': m['fits'],
                 'extra_count': m['extra_count'],
+                'extra_seasons': sorted(s for s, eps in obs_by_season.items() if type(s) is int and s >= 1 and eps and s not in s_map),
                 'fully_satisfied': m['fully_satisfied'],
                 'all_observed_seasons_exact': m['all_observed_seasons_exact'],
                 'seasons': self._season_summary_list(s_map, obs_by_season, today, buffer_days),
