@@ -441,6 +441,47 @@ class StorageSyncTests(unittest.TestCase):
         self.assertIn('"parent_id":"200"', sql)
         self.assertTrue(any('lift_by_token' in url for _, url, _, _ in http.requests))
 
+    def test_cms_native_replayer_heals_cloud_data_vs_local_strm_drift_and_skips_when_strm_present(self):
+        tree = {
+            '/影视/电视剧/欧美剧': [{'storage': 'u115', 'fileid': '200', 'parent_fileid': '100', 'name': '风骚律师 (2015)', 'path': '/影视/电视剧/欧美剧/风骚律师 (2015)/', 'type': 'dir'}],
+            '/影视/电视剧/欧美剧/风骚律师 (2015)': [{'storage': 'u115', 'fileid': '300', 'parent_fileid': '200', 'name': 'Season 02', 'path': '/影视/电视剧/欧美剧/风骚律师 (2015)/Season 02/', 'type': 'dir'}],
+        }
+        storage_reader = FakeStorageReader(tree=tree)
+        # Video '410' ALREADY exists in CMS cloud_data, but local .strm file is missing on disk!
+        with tempfile.TemporaryDirectory() as tmp:
+            strm_root = Path(tmp) / '影视'
+            strm_root.mkdir()
+            http = FakeCmsHttp(existing_cloud_fids=['100', '200', '300', '410'])
+            cfg = validate_config({
+                'storage_verify_enabled': True, 'storage_sync_mode': 'cms_native',
+                'cms_base_url': 'http://192.168.0.66:9527', 'cms_username': 'admin', 'cms_password': 'secret',
+                'strm_cloud_prefix': '/影视', 'strm_local_root': str(strm_root),
+            })
+            replayer = CmsNativeReplayer(cfg, http_client=http, clock=lambda: 1798196500.0)
+            sync_item = {
+                'unit_key': 'themoviedb:tv:60059:2:10',
+                'dir_path': '/影视/电视剧/欧美剧/风骚律师 (2015)/Season 02',
+                'file': {'fileid': '410', 'parent_fileid': '300', 'name': '风骚律师 S02E10.mkv',
+                         'path': '/影视/电视剧/欧美剧/风骚律师 (2015)/Season 02/风骚律师 S02E10.mkv',
+                         'size': 900_000_000, 'extension': 'mkv', 'pickcode': 'bcs0210pc'},
+            }
+            res_drift = replayer.replay_items([sync_item], storage_reader)
+            self.assertEqual(res_drift['enqueued'], 1)
+            self.assertEqual(res_drift['skipped_existing'], 0)
+            self.assertTrue(res_drift['triggered'])
+            self.assertIn("'copy_folder'", http.inserted_sqls[0])
+
+            # Now create the local .strm file -> replay should skip copy_folder and count skipped_existing=1
+            strm_file = strm_root / '电视剧/欧美剧/风骚律师 (2015)/Season 02/风骚律师 S02E10.strm'
+            strm_file.parent.mkdir(parents=True, exist_ok=True)
+            strm_file.write_text('http://192.168.0.66:9527/d/bcs0210pc.mkv?/风骚律师 S02E10.mkv', encoding='utf-8')
+            http2 = FakeCmsHttp(existing_cloud_fids=['100', '200', '300', '410'])
+            replayer2 = CmsNativeReplayer(cfg, http_client=http2, clock=lambda: 1798196500.0)
+            res_ok = replayer2.replay_items([sync_item], storage_reader)
+            self.assertEqual(res_ok['enqueued'], 0)
+            self.assertEqual(res_ok['skipped_existing'], 1)
+            self.assertFalse(res_ok['triggered'])
+
     def test_local_strm_exclusive_write_no_overwrite_and_traversal_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / '影视'

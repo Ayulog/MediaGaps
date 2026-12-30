@@ -333,25 +333,42 @@ class CmsNativeReplayer:
                 events.append(('copy_folder', payload))
                 continue
 
-            # Parent folder exists in cloud_data: check if video (or any companion) is absent from cloud_data.
-            # Enqueueing copy_folder on the parent folder lets CMS natively fetch real sha1/pick_code/companions
-            # from 115, skip existing .strm files, create only the missing ones, write cloud_data, and refresh Emby.
+            # Parent folder exists in cloud_data: check whether the video (or companions) is absent from
+            # cloud_data OR its local .strm is missing on disk (CMS cloud_data-vs-disk drift).
+            # Enqueueing copy_folder on the parent folder is idempotent: CMS skips existing .strm files,
+            # natively recreates any missing .strm with real sha1/companions, writes cloud_data, and refreshes Emby.
             parent_node = chain[-1] if chain else None
             parent_fid = str((parent_node.get('fileid') if parent_node else '') or f.get('parent_fileid') or '')
             if not parent_fid or parent_fid not in existing_fids:
                 continue
+            local_root = str(self.config.get('strm_local_root') or '').strip()
+            cloud_prefix = self.config.get('strm_cloud_prefix') or '/影视'
+
+            def _local_strm_present(video_entry):
+                if not local_root or not video_entry.get('path'):
+                    return False
+                try:
+                    lp = map_cloud_path_to_local_strm(video_entry.get('path'), cloud_prefix, local_root)
+                    return lp.is_file() and lp.stat().st_size > 0
+                except Exception:
+                    return False
+
             candidates = [f] + list(item.get('companions') or ())
-            missing_any = False
+            needs_copy_folder = False
             for entry in candidates:
                 efid = str(entry.get('fileid') or '')
                 if not efid or not DIGIT_RE.fullmatch(efid):
                     continue
                 if efid in existing_fids:
                     if entry is f:
-                        skipped_existing += 1
+                        if _local_strm_present(entry):
+                            skipped_existing += 1
+                        else:
+                            # Either local .strm is missing on disk (drift) or strm_local_root is remote/unset
+                            needs_copy_folder = True
                     continue
-                missing_any = True
-            if not missing_any:
+                needs_copy_folder = True
+            if not needs_copy_folder:
                 continue
             if parent_fid in queued_fids or parent_fid in pending_fids:
                 continue
